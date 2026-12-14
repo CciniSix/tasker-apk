@@ -1,6 +1,7 @@
 name: publish-latest
 
 # 每小时检查；仅当 Dropbox 文件夹 zip 大小变化时才下载 1GB
+# Release tag 固定为 tasker，资产名为最新 APK 的完整文件名
 on:
   workflow_dispatch:
   schedule:
@@ -15,6 +16,7 @@ permissions:
 
 env:
   GH_REPO: CciniSix/tasker-apk
+  FIXED_TAG: tasker
 
 jobs:
   keepalive:
@@ -73,12 +75,9 @@ jobs:
           NEW_SIZE: ${{ steps.head.outputs.size }}
         run: |
           set -euo pipefail
-          CUR_TAG=$(gh release list --limit 1 --json tagName -q '.[0].tagName' 2>/dev/null || true)
-          LAST_SIZE=''
-          if [ -n "$CUR_TAG" ]; then
-            LAST_SIZE=$(gh release view "$CUR_TAG" --json body -q '.body' 2>/dev/null | grep -o 'zip_size=[0-9]*' | head -1 | cut -d= -f2 || true)
-          fi
-          echo "cur_tag=$CUR_TAG last_size=${LAST_SIZE:-none} new_size=${NEW_SIZE:-none}"
+          BODY=$(gh release view "$FIXED_TAG" --json body -q '.body' 2>/dev/null || true)
+          LAST_SIZE=$(printf '%s' "$BODY" | grep -o 'zip_size=[0-9]*' | head -1 | cut -d= -f2 || true)
+          echo "LAST_SIZE=${LAST_SIZE:-none} NEW_SIZE=${NEW_SIZE:-none}"
           if [ -z "$NEW_SIZE" ] || [ "$NEW_SIZE" != "$LAST_SIZE" ]; then
             echo 'change=1' >> "$GITHUB_OUTPUT"
           else
@@ -102,45 +101,55 @@ jobs:
           if not apks:
               print('/none')
               print('NONE')
+              print('NONE')
           else:
               dt, name = apks[0]
+              base = name.split('/')[-1]
               print(name)
-              print(name.split('/')[-1][:-4])
+              print(base)
+              print(base[:-4])
           PY
           cat newest.txt
           echo "zip_path=$(sed -n '1p' newest.txt)" >> "$GITHUB_OUTPUT"
-          echo "tag=$(sed -n '2p' newest.txt)" >> "$GITHUB_OUTPUT"
+          echo "apk_name=$(sed -n '2p' newest.txt)" >> "$GITHUB_OUTPUT"
+          echo "apk_base=$(sed -n '3p' newest.txt)" >> "$GITHUB_OUTPUT"
 
-      - name: Is tag current
+      - name: Is APK already published
         if: steps.cmp.outputs.change == '1'
         id: same
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          NEW_TAG: ${{ steps.find.outputs.tag }}
+          NEW_APK: ${{ steps.find.outputs.apk_name }}
         run: |
-          CUR=$(gh release list --limit 1 --json tagName -q '.[0].tagName' 2>/dev/null || true)
-          if [ -n "$CUR" ] && [ "$CUR" = "$NEW_TAG" ]; then echo 'same=1' >> "$GITHUB_OUTPUT"; else echo 'same=0' >> "$GITHUB_OUTPUT"; fi
+          set -euo pipefail
+          CUR_ASSET=$(gh release view "$FIXED_TAG" --json assets -q '.assets[0].name' 2>/dev/null || true)
+          echo "cur_asset=${CUR_ASSET:-none} new_apk=${NEW_APK}"
+          if [ -n "$CUR_ASSET" ] && [ "$CUR_ASSET" = "$NEW_APK" ]; then
+            echo 'same=1' >> "$GITHUB_OUTPUT"
+          else
+            echo 'same=0' >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Extract newest APK
         if: steps.cmp.outputs.change == '1' && steps.same.outputs.same == '0'
         env:
           ZIP_PATH: ${{ steps.find.outputs.zip_path }}
-          TAG: ${{ steps.find.outputs.tag }}
+          APK_NAME: ${{ steps.find.outputs.apk_name }}
         run: |
           set -euo pipefail
-          python3 - "$ZIP_PATH" "$TAG" <<'PY'
+          python3 - "$ZIP_PATH" "$APK_NAME" <<'PY'
           import sys, zipfile
-          zp, tag = sys.argv[1], sys.argv[2]
+          zp, apk = sys.argv[1], sys.argv[2]
           z = zipfile.ZipFile('folder.zip')
-          with z.open(zp) as f, open(tag + '.apk','wb') as o:
+          with z.open(zp) as f, open(apk, 'wb') as o:
               while True:
                   b = f.read(1<<20)
                   if not b: break
                   o.write(b)
-          print('extracted ->', tag + '.apk')
+          print('extracted ->', apk)
           PY
-          ls -la "$TAG.apk"
-          sha256sum "$TAG.apk"
+          ls -la "$APK_NAME"
+          sha256sum "$APK_NAME"
 
       - name: Delete all existing releases
         if: steps.cmp.outputs.change == '1' && steps.same.outputs.same == '0'
@@ -149,31 +158,34 @@ jobs:
         run: |
           set -euo pipefail
           gh release list --limit 100 --json tagName -q '.[].tagName' | while read -r t; do
-            [ -n "$t" ] && gh release delete "$t" --yes --cleanup-tag || true
+            [ -n "$t" ] && gh release delete "$t" --yes --cleanup-tag >/dev/null 2>&1 || true
           done
           echo 'cleared'
 
-      - name: Publish only newest
+      - name: Publish under fixed tag
         if: steps.cmp.outputs.change == '1' && steps.same.outputs.same == '0'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.find.outputs.tag }}
+          APK_NAME: ${{ steps.find.outputs.apk_name }}
+          APK_BASE: ${{ steps.find.outputs.apk_base }}
           ZIP_SIZE: ${{ steps.head.outputs.size }}
         run: |
           set -euo pipefail
-          NOTES="Latest APK from Dropbox /Archive/Tasker-Direct | zip_size=${ZIP_SIZE}"
-          # tag / 标题 / 资产名 统一使用最新 APK 的完整文件名（标题不带 .apk）
-          gh release create "$TAG" "$TAG.apk" --title "$TAG" --notes "$NOTES"
+          NOTES="Latest APK from Dropbox /Archive/Tasker-Direct | apk_name=${APK_NAME} | zip_size=${ZIP_SIZE}"
+          # tag 固定为 tasker；标题与资产名使用最新 APK 的完整文件名
+          gh release create "$FIXED_TAG" "$APK_NAME" --title "$APK_BASE" --notes "$NOTES"
+          echo '=== final ==='
           gh release list --limit 100
+          gh release view "$FIXED_TAG" --json tagName,name,assets -q '{tag:.tagName,title:.name,assets:[.assets[].name]}'
 
-      - name: Refresh fingerprint
+      - name: Refresh fingerprint (same APK)
         if: steps.cmp.outputs.change == '1' && steps.same.outputs.same == '1'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.find.outputs.tag }}
+          APK_NAME: ${{ steps.find.outputs.apk_name }}
           ZIP_SIZE: ${{ steps.head.outputs.size }}
         run: |
           set -euo pipefail
-          NOTES="Latest APK from Dropbox /Archive/Tasker-Direct | zip_size=${ZIP_SIZE}"
-          gh release edit "$TAG" --notes "$NOTES"
-          echo "fingerprint=${ZIP_SIZE}"
+          NOTES="Latest APK from Dropbox /Archive/Tasker-Direct | apk_name=${APK_NAME} | zip_size=${ZIP_SIZE}"
+          gh release edit "$FIXED_TAG" --notes "$NOTES"
+          echo "fingerprint=${ZIP_SIZE} apk=${APK_NAME}"
