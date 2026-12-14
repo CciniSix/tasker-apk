@@ -1,0 +1,45 @@
+2026-12-14T05:14:56.3092735Z [36;1mecho "--- curl ---"[0m
+2026-12-14T05:14:56.3094140Z [36;1mcurl -sS -L --max-time 300 -A "$UA" -o page.html -w 'http=%{http_code} size=%{size_download}\n' "$U"[0m
+2026-12-14T05:14:56.3095814Z [36;1mecho "curl_exit=$?"[0m
+2026-12-14T05:14:56.3096585Z [36;1mls -la page.html 2>&1[0m
+2026-12-14T05:14:56.3097372Z [36;1m} > probe2.txt 2>&1[0m
+--
+2026-12-14T05:14:56.3101510Z [36;1mprint('html_len', len(html))[0m
+2026-12-14T05:14:56.3102504Z [36;1mprint('has_initDataBase64', 'initDataBase64' in html)[0m
+2026-12-14T05:14:56.3103600Z [36;1mprint('has_initData', 'initData' in html)[0m
+2026-12-14T05:14:56.3104871Z [36;1mfor k in ['file_name','entries','"contents"','shared_folder','template_id','PATH']:[0m
+2026-12-14T05:14:56.3106122Z [36;1m    print(repr(k), html.count(k))[0m
+--
+2026-12-14T05:14:56.3108468Z [36;1mprint('match', bool(m))[0m
+2026-12-14T05:14:56.3109439Z [36;1mif m:[0m
+2026-12-14T05:14:56.3110227Z [36;1m    b64=m.group(1); print('b64_len', len(b64))[0m
+2026-12-14T05:14:56.3111266Z [36;1m    raw=base64.b64decode(b64); print('raw[:4]', raw[:4])[0m
+2026-12-14T05:14:56.3112591Z [36;1m    for nm,fn in [('plain',lambda x:x),('gzip',gzip.decompress),('zlib',zlib.decompress)]:[0m
+2026-12-14T05:14:56.3113760Z [36;1m        try:[0m
+--
+2026-12-14T05:14:56.3119803Z [36;1m            print('fail',nm,type(e).__name__,str(e)[:60])[0m
+2026-12-14T05:14:56.3121124Z [36;1mPY[0m
+2026-12-14T05:14:56.3121897Z [36;1mcat probe2.txt[0m
+--
+2026-12-14T05:14:56.3127678Z [36;1mgit push || echo pushfail[0m
+2026-12-14T05:14:56.3162816Z shell: /usr/bin/bash -e {0}
+2026-12-14T05:14:56.3163568Z ##[endgroup]
+2026-12-14T05:14:57.5907984Z --- curl ---
+2026-12-14T05:14:57.5908444Z http=200 size=271007
+2026-12-14T05:14:57.5908832Z curl_exit=0
+2026-12-14T05:14:57.5909129Z -rw-r--r-- 1 runner runner 271007 Dec 14 05:14 page.html
+2026-12-14T05:14:57.5909465Z html_len 271007
+2026-12-14T05:14:57.5909700Z has_initDataBase64 True
+2026-12-14T05:14:57.5910131Z has_initData True
+2026-12-14T05:14:57.5910367Z 'file_name' 0
+2026-12-14T05:14:57.5910636Z 'entries' 0
+--
+2026-12-14T05:14:57.5911909Z match True
+2026-12-14T05:14:57.5912135Z b64_len 856
+2026-12-14T05:14:57.5912362Z raw[:4] b'\x12 86'
+2026-12-14T05:14:57.5912809Z fail plain UnicodeDecodeError 'utf-8' codec can't decode byte 0xd0 in position 35: invalid
+2026-12-14T05:14:57.5913846Z fail gzip BadGzipFile Not a gzipped file (b'\x12 ')
+2026-12-14T05:14:57.5914313Z fail zlib error Error -3 while decompressing data: incorrect header check
+2026-12-14T05:14:57.5986966Z On branch main
+2026-12-14T05:14:57.5987264Z Your branch is up to date with 'origin/main'.
+grep: logs/p: Is a directory
