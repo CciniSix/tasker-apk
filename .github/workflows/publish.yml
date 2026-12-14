@@ -1,12 +1,12 @@
 name: publish-latest
 
-# 每小时检查；仅当 Dropbox 文件夹 zip 大小变化时才下载 1GB
+# 每 2 小时检查；仅当 Dropbox 文件夹 zip 大小变化时才下载 1GB
 # Release 的 tag 与 title 都固定为 tasker，资产名为最新 APK 的完整文件名
 # 指纹存在仓库 state.json（不依赖 Release body，避免删 Release 丢指纹）
 on:
   workflow_dispatch:
   schedule:
-    - cron: '0 * * * *'
+    - cron: '0 */2 * * *'
   push:
     branches: [main]
     paths:
