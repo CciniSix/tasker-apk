@@ -1,0 +1,61 @@
+name: publish-latest
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/publish.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download latest APK
+        run: |
+          set -euo pipefail
+          UA='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+          U='https://www.dropbox.com/scl/fo/z1p8lmtbpxgy8l7n2clvi/APxk-esOa0RWUM6jeyFLAP4/Archive/Tasker-Direct/6.8.2-beta/Tasker-6.8.2-beta-20261210_1611.apk?rlkey=7invuj96u4ccbldu10z6jgier&e=2&dl=1'
+          code=$(curl -sS -L --max-time 600 -A "$UA" -o apk.bin -w '%{http_code}' "$U" || echo 000)
+          sz=$(stat -c%s apk.bin 2>/dev/null || echo 0)
+          echo "direct http=$code size=$sz"
+          if [ "$code" != "200" ] || [ "$sz" -lt 40000000 ]; then
+            echo 'fallback: full folder zip'
+            S='https://www.dropbox.com/scl/fo/z1p8lmtbpxgy8l7n2clvi/APxk-esOa0RWUM6jeyFLAP4/Archive/Tasker-Direct?rlkey=7invuj96u4ccbldu10z6jgier&e=2&subfolder_nav_tracking=1&dl=1&sort=desc'
+            curl -sS -L --max-time 1800 -A "$UA" -o folder.zip -w 'zip http=%{http_code} size=%{size_download}\n' "$S"
+            python3 - <<'PY'
+          import zipfile
+          z = zipfile.ZipFile('folder.zip')
+          want = '6.8.2-beta/Tasker-6.8.2-beta-20261210_1611.apk'
+          with z.open(want) as f, open('apk.bin','wb') as o:
+              while True:
+                  b = f.read(1<<20)
+                  if not b: break
+                  o.write(b)
+          print('extracted', want)
+          PY
+          fi
+          ls -la apk.bin
+          sha256sum apk.bin
+
+      - name: Clear all releases and publish only latest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # 删除所有现有 release（含 tag）
+          gh release list --limit 100 --json tagName -q '.[].tagName' | while read -r t; do
+            [ -n "$t" ] && gh release delete "$t" --yes --cleanup-tag || true
+          done
+          cp apk.bin Tasker-6.8.2-beta-20261210_1611.apk
+          gh release create v6.8.2-beta Tasker-6.8.2-beta-20261210_1611.apk \
+            --title 'Tasker 6.8.2-beta (2026-12-10)' \
+            --notes 'Latest APK from Dropbox /Archive/Tasker-Direct/6.8.2-beta'
+          echo '=== final releases ==='
+          gh release list --limit 100
