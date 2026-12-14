@@ -1,9 +1,11 @@
 name: publish-latest
 
+# 每小时检查一次；但只有当 Dropbox 分享文件夹的 zip 大小发生变化时才实际下载 1GB
+# （Dropbox 不支持 Range，也没有公开列表 API，故用 zip 大小作为变化指纹）
 on:
   workflow_dispatch:
   schedule:
-    - cron: '0 * * * *'   # 每小时整点
+    - cron: '0 * * * *'
   push:
     branches: [main]
     paths:
@@ -12,21 +14,68 @@ on:
 permissions:
   contents: write
 
+env:
+  FOLDER_URL: 'https://www.dropbox.com/scl/fo/z1p8lmtbpxgy8l7n2clvi/APxk-esOa0RWUM6jeyFLAP4/Archive/Tasker-Direct?rlkey=7invuj96u4ccbldu10z6jgier&e=2&subfolder_nav_tracking=1&sort=desc'
+
 jobs:
   publish:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - name: HEAD - get zip size fingerprint
+        id: head
+        run: |
+          set -euo pipefail
+          UA='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+          # dl=1 才走 zip 下载，才有 Content-Length
+          SIZE=$(curl -sSL --max-time 120 -A "$UA" -o /dev/null -D - -w '%{size_download}' "$1" 2>/dev/null || true)
+          # 从 302 的 location 拿真实 zip 的 Content-Length 更靠谱
+          ZIPURL=$(curl -sS --max-time 120 -A "$UA" -o /dev/null -D - "${FOLDER_URL}&dl=1" 2>/dev/null | tr -d '\r' | awk 'tolower($1)=="location:"{print $2}')
+          echo "zipurl_prefix=${ZIPURL:0:80}"
+          CL=''
+          if [ -n "$ZIPURL" ]; then
+            CL=$(curl -sSI --max-time 120 -A "$UA" "$ZIPURL" 2>/dev/null | tr -d '\r' | awk 'tolower($1)=="content-length:"{print $2}')
+          fi
+          if [ -z "$CL" ]; then
+            CL=$(curl -sSI --max-time 120 -A "$UA" "${FOLDER_URL}&dl=1" 2>/dev/null | tr -d '\r' | awk 'tolower($1)=="content-length:"{print $2}')
+          fi
+          echo "zip_content_length=$CL"
+          echo "size=$CL" >> $GITHUB_OUTPUT
+        env:
+          X: '1'
 
-      - name: Find newest APK from Dropbox folder
+      - name: Compare with last published fingerprint
+        id: cmp
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NEW_SIZE: ${{ steps.head.outputs.size }}
+        run: |
+          set -euo pipefail
+          CUR_TAG=$(gh release list --limit 1 --json tagName -q '.[0].tagName' 2>/dev/null || echo '')
+          CUR_BODY=''
+          if [ -n "$CUR_TAG" ]; then
+            CUR_BODY=$(gh release view "$CUR_TAG" --json body -q '.body' 2>/dev/null || echo '')
+          fi
+          LAST_SIZE=$(printf '%s' "$CUR_BODY" | grep -o 'zip_size=[0-9]*' | head -1 | cut -d= -f2 || true)
+          echo "cur_tag=$CUR_TAG last_zip_size=${LAST_SIZE:-none} new_zip_size=${NEW_SIZE:-none}"
+          if [ -z "$NEW_SIZE" ]; then
+            echo "→ HEAD 未拿到大小，为了不漏更新，继续执行"
+            echo "change=1" >> $GITHUB_OUTPUT
+          elif [ "$NEW_SIZE" = "$LAST_SIZE" ]; then
+            echo "→ zip 大小未变，无新版本，跳过下载"
+            echo "change=0" >> $GITHUB_OUTPUT
+          else
+            echo "→ zip 大小已变，可能有新版本，开始下载"
+            echo "change=1" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Download folder zip and find newest APK
+        if: steps.cmp.outputs.change == '1'
         id: find
         run: |
           set -euo pipefail
           UA='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
-          S='https://www.dropbox.com/scl/fo/z1p8lmtbpxgy8l7n2clvi/APxk-esOa0RWUM6jeyFLAP4/Archive/Tasker-Direct?rlkey=7invuj96u4ccbldu10z6jgier&e=2&subfolder_nav_tracking=1&dl=1&sort=desc'
-          echo 'downloading folder zip...'
-          curl -sS -L --max-time 1800 -A "$UA" -o folder.zip -w 'zip http=%{http_code} size=%{size_download}\n' "$S"
+          curl -sSL --max-time 1800 -A "$UA" -o folder.zip -w 'zip http=%{http_code} size=%{size_download}\n' "${FOLDER_URL}&dl=1"
           python3 - <<'PY' > newest.txt
           import zipfile
           z = zipfile.ZipFile('folder.zip')
@@ -37,9 +86,8 @@ jobs:
           else:
               dt, name = apks[0]
               base = name.split('/')[-1]
-              tag = base[:-4]  # 去掉 .apk
               print(name)
-              print(tag)
+              print(base[:-4])
               print('%04d-%02d-%02d %02d:%02d:%02d' % dt)
           PY
           echo '--- newest ---'; cat newest.txt
@@ -48,23 +96,23 @@ jobs:
           echo "zip_path=$ZIP_PATH" >> $GITHUB_OUTPUT
           echo "tag=$TAG" >> $GITHUB_OUTPUT
 
-      - name: Compare with current release
-        id: cmp
+      - name: Check if tag already current
+        if: steps.cmp.outputs.change == '1'
+        id: same
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           NEW_TAG: ${{ steps.find.outputs.tag }}
         run: |
-          set -euo pipefail
-          CUR=$(gh release list --limit 100 --json tagName -q '.[].tagName' | head -1 || true)
-          echo "current_tag=$CUR new_tag=$NEW_TAG"
-          if [ "$CUR" = "$NEW_TAG" ]; then
-            echo "change=0" >> $GITHUB_OUTPUT
+          CUR=$(gh release list --limit 1 --json tagName -q '.[0].tagName' 2>/dev/null || echo '')
+          if [ "$CUR" = "$NEW_TAG" ] && [ -n "$CUR" ]; then
+            echo '→ 最新 APK 与当前 Release 相同，仅更新指纹'
+            echo "same=1" >> $GITHUB_OUTPUT
           else
-            echo "change=1" >> $GITHUB_OUTPUT
+            echo "same=0" >> $GITHUB_OUTPUT
           fi
 
       - name: Extract newest APK
-        if: steps.cmp.outputs.change == '1'
+        if: steps.cmp.outputs.change == '1' && steps.same.outputs.same == '0'
         run: |
           set -euo pipefail
           ZIP_PATH='${{ steps.find.outputs.zip_path }}'
@@ -83,11 +131,13 @@ jobs:
           ls -la "$TAG.apk"
           sha256sum "$TAG.apk"
 
-      - name: Publish (clear old releases, keep only newest)
-        if: steps.cmp.outputs.change == '1'
+      - name: Publish (keep only newest release)
+        if: steps.cmp.outputs.change == '1' && steps.same.outputs.same == '0'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.find.outputs.tag }}
+          ZIP_SIZE: ${{ steps.head.outputs.size }}
+          DT: ${{ steps.find.outputs.zip_path }}
         run: |
           set -euo pipefail
           gh release list --limit 100 --json tagName -q '.[].tagName' | while read -r t; do
@@ -95,6 +145,21 @@ jobs:
           done
           gh release create "$TAG" "$TAG.apk" \
             --title "$TAG" \
-            --notes 'Latest APK from Dropbox /Archive/Tasker-Direct'
+            --notes "Latest APK from Dropbox /Archive/Tasker-Direct
+
+          zip_size=${ZIP_SIZE}  <- 供下一个小时的 HEAD 指纹比对，勿删"
           echo '=== final releases ==='
           gh release list --limit 100
+
+      - name: Update fingerprint when tag unchanged
+        if: steps.cmp.outputs.change == '1' && steps.same.outputs.same == '1'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.find.outputs.tag }}
+          ZIP_SIZE: ${{ steps.head.outputs.size }}
+        run: |
+          set -euo pipefail
+          gh release edit "$TAG" --notes "Latest APK from Dropbox /Archive/Tasker-Direct
+
+          zip_size=${ZIP_SIZE}  <- 供下一个小时的 HEAD 指纹比对，勿删"
+          echo "fingerprint updated to ${ZIP_SIZE}"
