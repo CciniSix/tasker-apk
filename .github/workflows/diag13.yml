@@ -1,0 +1,31 @@
+name: diag13
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/diag13.yml']
+permissions:
+  contents: write
+  actions: read
+jobs:
+  d:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: log
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set +e
+          curl -sSL -H "Authorization: Bearer $GH_TOKEN" 'https://api.github.com/repos/CciniSix/tasker-apk/actions/workflows/publish.yml/runs?per_page=3' -o rs.json
+          python3 -c "import json;d=json.load(open('rs.json'));[print(r['id'],r['event'],r['status'],r['conclusion'],r['created_at']) for r in d['workflow_runs']]" > diag13.txt
+          RID=$(python3 -c "import json;d=json.load(open('rs.json'));print(d['workflow_runs'][0]['id'])")
+          curl -sSL -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/CciniSix/tasker-apk/actions/runs/$RID/jobs" | python3 -c "import sys,json;d=json.load(sys.stdin);[print('JOB',j['name'],j['conclusion'],[(s['number'],s['name'],s['conclusion']) for s in j['steps']]) for j in d['jobs']]" >> diag13.txt
+          curl -sSL -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/CciniSix/tasker-apk/actions/runs/$RID/logs" -o l.zip
+          unzip -o l.zip -d lg >/dev/null 2>&1
+          cat lg/*/* 2>/dev/null | sed 's/^[0-9T:.\-]*Z //' | grep -iE 'cur_tag|skip|change=|zip_content|ASSET|unchanged' | tail -20 >> diag13.txt
+          cat diag13.txt
+          git config user.name bot; git config user.email bot@x
+          git add diag13.txt; git commit -m 'diag13 [skip ci]' || echo none
+          git pull --rebase origin main || true
+          git push || echo pushfail
