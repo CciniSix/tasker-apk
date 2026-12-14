@@ -1,0 +1,19 @@
+name: kick
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/kick.yml']
+permissions:
+  contents: read
+  actions: write
+jobs:
+  k:
+    runs-on: ubuntu-latest
+    steps:
+      - name: dispatch publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh workflow run publish.yml --ref main || gh api -X POST repos/CciniSix/tasker-apk/actions/workflows/publish.yml/dispatches -f ref=main
+          echo dispatched
