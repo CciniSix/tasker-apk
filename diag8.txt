@@ -1,0 +1,96 @@
+﻿2026-12-14T05:26:45.9293016Z Current runner version: '2.338.2'
+##[group]Runner Image Provisioner
+Hosted Compute Agent
+Version: 20261111.635
+Commit: b8a594ea514ff44cadb5342986c68b1eac6e22ed
+Build Date: 2026-11-11T01:49:01Z
+Worker ID: {826957aa-216e-4175-8b5f-73ae61017ebf}
+Region: northcentralus
+Cloud: Azure
+##[endgroup]
+##[group]Operating System
+Ubuntu
+26.04.1
+LTS
+##[endgroup]
+##[group]Runner Image
+Image: ubuntu-26.04
+Version: 20261129.15.1
+Included Software: https://github.com/actions/runner-images/blob/ubuntu26/20261129.15/images/ubuntu/Ubuntu2604-Readme.md
+Image Release: https://github.com/actions/runner-images/releases/tag/ubuntu26%2F20261129.15
+##[endgroup]
+##[group]GITHUB_TOKEN Permissions
+Contents: read
+Metadata: read
+##[endgroup]
+Secret source: Actions
+Cache mode: write
+Prepare workflow directory
+Prepare all required actions
+Complete job name: p
+﻿2026-12-14T05:26:46.0990334Z ##[group]Run UA='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+[36;1mUA='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'[0m
+[36;1mS='https://www.dropbox.com/scl/fo/z1p8lmtbpxgy8l7n2clvi/APxk-esOa0RWUM6jeyFLAP4/Archive/Tasker-Direct?rlkey=7invuj96u4ccbldu10z6jgier&e=2&subfolder_nav_tracking=1&dl=1&sort=desc'[0m
+[36;1mecho '=== 1. no-follow headers ==='[0m
+[36;1mcurl -sS -D - -o /dev/null --max-time 60 -A "$UA" "$S" | head -20[0m
+[36;1mecho '=== 2. curl -r tail (follow redirects) ==='[0m
+[36;1mcurl -sSL --max-time 120 -A "$UA" -r 1070960635-1070962989 -o tail2.bin -w 'http=%{http_code} dl=%{size_download}\n' "$S"[0m
+[36;1mls -la tail2.bin[0m
+[36;1mxxd tail2.bin 2>/dev/null | head -3 || od -A x -t x1z tail2.bin | head -3[0m
+[36;1mecho '=== 3. resolve final url then range ==='[0m
+[36;1mFINAL=$(curl -sSL -o /dev/null -w '%{url_effective}' --max-time 60 -A "$UA" "$S")[0m
+[36;1mecho "final=${FINAL:0:200}"[0m
+[36;1mecho '=== 4. dl.dropboxusercontent with correct path ==='[0m
+[36;1mF='https://dl.dropboxusercontent.com/scl/fo/z1p8lmtbpxgy8l7n2clvi/APxk-esOa0RWUM6jeyFLAP4/Archive/Tasker-Direct/6.8.2-beta/Tasker-6.8.2-beta-20261210_1611.apk?rlkey=7invuj96u4ccbldu10z6jgier&dl=1'[0m
+[36;1mcurl -sS -L --max-time 120 -A "$UA" -o f1.bin -w 'http=%{http_code} dl=%{size_download} type=%{content_type}\n' "$F" | tee -a r.txt[0m
+[36;1mhead -c 8 f1.bin | xxd | head -1 || true[0m
+[36;1mecho '=== 5. same but with /scl/fi/ style guess skipped; try ?raw=1 ==='[0m
+[36;1mF2='https://www.dropbox.com/scl/fo/z1p8lmtbpxgy8l7n2clvi/APxk-esOa0RWUM6jeyFLAP4/Archive/Tasker-Direct/6.8.2-beta/Tasker-6.8.2-beta-20261210_1611.apk?rlkey=7invuj96u4ccbldu10z6jgier&raw=1'[0m
+[36;1mcurl -sS -L --max-time 120 -A "$UA" -o f2.bin -w 'http=%{http_code} dl=%{size_download} type=%{content_type}\n' "$F2"[0m
+[36;1mhead -c 8 f2.bin | xxd | head -1 || true[0m
+shell: /usr/bin/bash -e {0}
+##[endgroup]
+=== 1. no-follow headers ===
+HTTP/2 302 
+content-type: text/html; charset=utf-8
+location: https://uc9c11b11cae743fce2bca472f3f.dl.dropboxusercontent.com/zip_download_get/CxKHl9q0p4E3lMlulh6shObPMZGCplRWNPluJMSJUigqliK4ORKqZt2oxzYHT8p89DP6kyEvxSDJ4El29fNip6Bykc3NN-gfrvdJcNQmriwEwQ#
+pragma: no-cache
+referrer-policy: strict-origin-when-cross-origin
+set-cookie: gvc=NTgxNDU4MzEwMzAzMTYzMjQwNjI1NjIyMzg5MjgzMTg4MjA2MDE=; Path=/; Expires=Sat, 13 Dec 2031 05:26:46 GMT; HttpOnly; Secure; SameSite=None
+set-cookie: t=r2YhBKnlGgDlsIIhBQkDv19Q; Path=/; Domain=dropbox.com; Expires=Tue, 14 Dec 2027 05:26:46 GMT; HttpOnly; Secure; SameSite=None
+set-cookie: __Host-js_csrf=r2YhBKnlGgDlsIIhBQkDv19Q; Path=/; Expires=Tue, 14 Dec 2027 05:26:46 GMT; Secure; SameSite=None
+set-cookie: __Host-ss=__eFm-qelc; Path=/; Expires=Tue, 14 Dec 2027 05:26:46 GMT; HttpOnly; Secure; SameSite=Strict
+set-cookie: locale=en; Path=/; Domain=dropbox.com; Expires=Sat, 13 Dec 2031 05:26:46 GMT
+x-content-type-options: nosniff
+x-permitted-cross-domain-policies: none
+x-robots-tag: noindex, nofollow, noimageindex
+x-xss-protection: 1; mode=block
+content-length: 214
+date: Mon, 14 Dec 2026 05:26:47 GMT
+strict-transport-security: max-age=31536000; includeSubDomains
+server: envoy
+cache-control: no-cache, no-store
+alt-svc: h3=":443"; ma=86400, h3-29=":443"; ma=86400
+=== 2. curl -r tail (follow redirects) ===
+http=200 dl=1070963012
+-rw-r--r-- 1 runner runner 1070963012 Dec 14 05:27 tail2.bin
+00000000: 504b 0304 1400 0000 0000 a171 395b 0000  PK.........q9[..
+00000010: 0000 0000 0000 0000 0000 0100 0900 2f55  ............../U
+00000020: 5405 0001 ee4d d568 504b 0304 1400 0000  T....M.hPK......
+=== 3. resolve final url then range ===
+final=https://uc28ff73a6994f087e8fc0f9327b.dl.dropboxusercontent.com/zip_download_get/CxIHDMQ6CBhQM2W6ZEnHglXNNDZXDnniu7dTjasFTd_Vxh4mFF4-AXVQSPHx8Nbn3fhY4Jgeql6aFJlW4Mey1cHdAQrifJZFUTbLcZlkdNsUEw
+=== 4. dl.dropboxusercontent with correct path ===
+http=403 dl=925 type=text/html
+00000000: 3c21 444f 4354 5950                      <!DOCTYP
+=== 5. same but with /scl/fi/ style guess skipped; try ?raw=1 ===
+http=200 dl=258227 type=text/html; charset=utf-8
+00000000: 3c21 444f 4354 5950                      <!DOCTYP
+﻿2026-12-14T05:27:14.2620749Z Cleaning up orphan processes
+Evaluating p.if
+Evaluating: success()
+Result: true
+Requested labels: ubuntu-latest
+Job defined at: CciniSix/tasker-apk/.github/workflows/probe5.yml@refs/heads/main
+Waiting for a runner to pick up this job...
+Job is about to start running on the hosted runner: GitHub Actions 1000000658
+Job is waiting for a hosted runner to come online.
