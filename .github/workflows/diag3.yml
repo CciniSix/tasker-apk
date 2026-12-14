@@ -1,0 +1,31 @@
+name: diag3
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/diag3.yml']
+permissions:
+  contents: write
+  actions: read
+jobs:
+  d:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: dump
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh api repos/CciniSix/tasker-apk/actions/runs/49217263649/jobs > jobs.json 2>&1 || true
+          python3 - > diag3.txt 2>&1 <<'PY'
+          import json
+          d=json.load(open('jobs.json'))
+          for j in d.get('jobs',[]):
+              print('JOB', j['name'], j['conclusion'])
+              for s in j.get('steps',[]):
+                  print('  STEP', s['number'], s['name'], s['status'], s['conclusion'])
+          PY
+          cat diag3.txt
+          git config user.name bot; git config user.email bot@x
+          git add diag3.txt; git commit -m 'diag3 [skip ci]' || echo none
+          git push || echo pushfail
