@@ -1,0 +1,9 @@
+JOB publish failure [(1, 'Set up job', 'success'), (2, 'HEAD - get zip size fingerprint', 'failure'), (3, 'Compare with last published fingerprint', 'skipped'), (4, 'Download folder zip and find newest APK', 'skipped'), (5, 'Check if tag already current', 'skipped'), (6, 'Extract newest APK', 'skipped'), (7, 'Publish (keep only newest release)', 'skipped'), (8, 'Update fingerprint when tag unchanged', 'skipped'), (9, 'Complete job', 'success')]
+Image Release: https://github.com/actions/runner-images/releases/tag/ubuntu26%2F20261129.15
+Contents: write
+[36;1m# dl=1 才走 zip 下载，才有 Content-Length[0m
+[36;1mSIZE=$(curl -sSL --max-time 120 -A "$UA" -o /dev/null -D - -w '%{size_download}' "$1" 2>/dev/null || true)[0m
+[36;1m# 从 302 的 location 拿真实 zip 的 Content-Length 更靠谱[0m
+[36;1mecho "zipurl_prefix=${ZIPURL:0:80}"[0m
+[36;1mecho "zip_content_length=$CL"[0m
+[36;1mecho "size=$CL" >> $GITHUB_OUTPUT[0m
