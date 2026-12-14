@@ -1,0 +1,28 @@
+2026-12-14T05:24:07.8135942Z  * [new ref]         fe569d7b018f3e6791e2da550ff81d50db3b095d -> origin/main
+2026-12-14T05:24:07.8720252Z [36;1mprint('html_len', len(html))[0m
+2026-12-14T05:24:07.8726110Z [36;1mprint('--- candidate api paths ---')[0m
+2026-12-14T05:24:07.8729163Z [36;1mprint('--- xhr hints ---')[0m
+2026-12-14T05:24:07.8731310Z [36;1mfor k in ['ldapi','list_folder','list_shared','sharing/','_ajax','api_v2','file_id','shared_link']:[0m
+2026-12-14T05:24:07.8735188Z [36;1mprint('--- try ldapi ---')[0m
+2026-12-14T05:24:07.8737456Z [36;1mbody=json.dumps({'shared_link': PAGE.replace('&dl=0',''), 'subfolder': 'Archive/Tasker-Direct'}).encode()[0m
+2026-12-14T05:24:07.8742046Z [36;1mfor ep in ['https://www.dropbox.com/sharing/ldapi/list_folder','https://www.dropbox.com/sharing/list_shared_folder_entries','https://www.dropbox.com/list_shared_link_folder_entries']:[0m
+2026-12-14T05:24:07.8754708Z [36;1m        print(ep,'->',resp.status,len(d),d[:200])[0m
+2026-12-14T05:24:07.8757851Z [36;1m        print(ep,'-> FAIL',type(e).__name__,str(e)[:100])[0m
+2026-12-14T05:24:07.8787099Z [36;1m        print('FAIL',type(e).__name__,str(e)[:80], u[:110])[0m
+2026-12-14T05:24:10.7013530Z html_len 271013
+2026-12-14T05:24:10.7014414Z --- candidate api paths ---
+2026-12-14T05:24:10.7015247Z --- xhr hints ---
+2026-12-14T05:24:10.7015692Z ldapi 0
+2026-12-14T05:24:10.7016060Z list_folder 0
+2026-12-14T05:24:10.7016433Z list_shared 0
+2026-12-14T05:24:10.7016814Z sharing/ 0
+2026-12-14T05:24:10.7017605Z api_v2 12
+2026-12-14T05:24:10.7018007Z file_id 0
+2026-12-14T05:24:10.7018397Z shared_link 9
+2026-12-14T05:24:10.7019464Z --- try ldapi ---
+2026-12-14T05:24:10.7020547Z https://www.dropbox.com/sharing/ldapi/list_folder -> FAIL HTTPError HTTP Error 404: Not Found
+2026-12-14T05:24:10.7022151Z https://www.dropbox.com/sharing/list_shared_folder_entries -> FAIL HTTPError HTTP Error 404: Not Found
+2026-12-14T05:24:10.7024149Z https://www.dropbox.com/list_shared_link_folder_entries -> FAIL HTTPError HTTP Error 403: Forbidden
+2026-12-14T05:24:10.7026650Z FAIL HTTPError HTTP Error 403: Forbidden https://dl.dropboxusercontent.com/scl/fo/z1p8lmtbpxgy8l7n2clvi/{APxk-esOa0RWUM6jeyFLAP4}/Archive/Tasker-Direct
+2026-12-14T05:24:10.7028744Z OK 200 text/html; charset=utf-8 None b'<!DOCTYP' https://www.dropbox.com/scl/fo/z1p8lmtbpxgy8l7n2clvi/APxk-esOa0RWUM6jeyFLAP4/Archive/Tasker-Direct/6.8.2-beta/
+2026-12-14T05:24:10.7031080Z OK 200 text/html; charset=utf-8 None b'<!DOCTYP' https://www.dropbox.com/scl/fo/z1p8lmtbpxgy8l7n2clvi/APxk-esOa0RWUM6jeyFLAP4/Archive/Tasker-Direct/6.8.2-beta/
