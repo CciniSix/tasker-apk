@@ -1,0 +1,24 @@
+name: diag2
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/diag2.yml']
+permissions:
+  contents: write
+  actions: read
+jobs:
+  d:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: runs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh run list --limit 8 --json displayTitle,status,conclusion,createdAt,event,workflowName > diag2.txt 2>&1 || true
+          gh run list --limit 8 >> diag2.txt 2>&1 || true
+          cat diag2.txt
+          git config user.name bot; git config user.email bot@x
+          git add diag2.txt; git commit -m 'diag2 [skip ci]' || echo none
+          git push || echo pushfail
