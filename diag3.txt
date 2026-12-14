@@ -1,0 +1,8 @@
+JOB p failure
+  STEP 1 Set up job completed success
+  STEP 2 Run actions/checkout@v4 completed success
+  STEP 3 Fetch folder page html completed failure
+  STEP 4 Parse init data completed skipped
+  STEP 5 Commit completed success
+  STEP 10 Post Run actions/checkout@v4 completed success
+  STEP 11 Complete job completed success
