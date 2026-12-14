@@ -1,0 +1,51 @@
+name: probe2
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/probe2.yml']
+permissions:
+  contents: write
+jobs:
+  p:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch + parse
+        run: |
+          {
+          UA='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+          U='https://www.dropbox.com/scl/fo/z1p8lmtbpxgy8l7n2clvi/APxk-esOa0RWUM6jeyFLAP4/Archive/Tasker-Direct?rlkey=7invuj96u4ccbldu10z6jgier&e=2&subfolder_nav_tracking=1&dl=0'
+          echo "--- curl ---"
+          curl -sS -L --max-time 300 -A "$UA" -o page.html -w 'http=%{http_code} size=%{size_download}\n' "$U"
+          echo "curl_exit=$?"
+          ls -la page.html 2>&1
+          } > probe2.txt 2>&1
+          python3 - >> probe2.txt 2>&1 <<'PY'
+          import re, base64, json, gzip, zlib
+          html = open('page.html','rb').read().decode('utf-8','replace')
+          print('html_len', len(html))
+          print('has_initDataBase64', 'initDataBase64' in html)
+          print('has_initData', 'initData' in html)
+          for k in ['file_name','entries','"contents"','shared_folder','template_id','PATH']:
+              print(repr(k), html.count(k))
+          m = re.search(r'initDataBase64["\']?\s*[:=]\s*["\']([A-Za-z0-9+/=]+)', html)
+          print('match', bool(m))
+          if m:
+              b64=m.group(1); print('b64_len', len(b64))
+              raw=base64.b64decode(b64); print('raw[:4]', raw[:4])
+              for nm,fn in [('plain',lambda x:x),('gzip',gzip.decompress),('zlib',zlib.decompress)]:
+                  try:
+                      d=json.loads(fn(raw).decode('utf-8'))
+                      print('OK',nm,'keys',list(d.keys())[:30])
+                      open('initdata.json','w').write(json.dumps(d,ensure_ascii=False))
+                      break
+                  except Exception as e:
+                      print('fail',nm,type(e).__name__,str(e)[:60])
+          PY
+          cat probe2.txt
+          git config user.name bot; git config user.email bot@x
+          git add probe2.txt initdata.json page.html 2>/dev/null || true
+          git commit -m 'probe2 [skip ci]' || echo none
+          git push || echo pushfail
