@@ -13,11 +13,16 @@ on:
 permissions:
   contents: write
 
+env:
+  GH_REPO: CciniSix/tasker-apk
+
 jobs:
   publish:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
+      - uses: actions/checkout@v4
+
       - name: HEAD - zip size fingerprint
         id: head
         run: |
@@ -48,7 +53,7 @@ jobs:
           if [ -z "$NEW_SIZE" ] || [ "$NEW_SIZE" != "$LAST_SIZE" ]; then
             echo 'change=1' >> "$GITHUB_OUTPUT"
           else
-            echo 'skip: size unchanged'
+            echo 'skip: size unchanged (0 download)'
             echo 'change=0' >> "$GITHUB_OUTPUT"
           fi
 
@@ -108,6 +113,17 @@ jobs:
           ls -la "$TAG.apk"
           sha256sum "$TAG.apk"
 
+      - name: Delete all existing releases
+        if: steps.cmp.outputs.change == '1' && steps.same.outputs.same == '0'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release list --limit 100 --json tagName -q '.[].tagName' | while read -r t; do
+            [ -n "$t" ] && gh release delete "$t" --yes --cleanup-tag || true
+          done
+          echo 'cleared'
+
       - name: Publish only newest
         if: steps.cmp.outputs.change == '1' && steps.same.outputs.same == '0'
         env:
@@ -116,9 +132,6 @@ jobs:
           ZIP_SIZE: ${{ steps.head.outputs.size }}
         run: |
           set -euo pipefail
-          gh release list --limit 100 --json tagName -q '.[].tagName' | while read -r t; do
-            [ -n "$t" ] && gh release delete "$t" --yes --cleanup-tag || true
-          done
           NOTES="Latest APK from Dropbox /Archive/Tasker-Direct | zip_size=${ZIP_SIZE}"
           gh release create "$TAG" "$TAG.apk" --title "$TAG" --notes "$NOTES"
           gh release list --limit 100
