@@ -2,8 +2,14 @@ name: publish-latest
 
 # 每小时检查；仅当 Dropbox 文件夹 zip 大小变化时才下载 1GB
 # Release 的 tag 与 title 都固定为 tasker，资产名为最新 APK 的完整文件名
+# 手动触发时可勾选 force=true 强制重新下载发布（忽略指纹）
 on:
   workflow_dispatch:
+    inputs:
+      force:
+        description: '忽略指纹，强制下载并发布'
+        type: boolean
+        default: false
   schedule:
     - cron: '0 * * * *'
   push:
@@ -74,8 +80,14 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           NEW_SIZE: ${{ steps.head.outputs.size }}
+          FORCE: ${{ inputs.force }}
         run: |
           set -euo pipefail
+          if [ "$FORCE" = "true" ]; then
+            echo 'force=true → 忽略指纹，强制下载'
+            echo 'change=1' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           BODY=$(gh release view "$FIXED_TAG" --json body -q '.body' 2>/dev/null || true)
           LAST_SIZE=$(printf '%s' "$BODY" | grep -o 'zip_size=[0-9]*' | head -1 | cut -d= -f2 || true)
           echo "LAST_SIZE=${LAST_SIZE:-none} NEW_SIZE=${NEW_SIZE:-none}"
@@ -117,8 +129,14 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           NEW_APK: ${{ steps.find.outputs.apk_name }}
+          FORCE: ${{ inputs.force }}
         run: |
           set -euo pipefail
+          if [ "$FORCE" = "true" ]; then
+            echo 'force=true → 强制重新发布'
+            echo 'same=0' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           CUR_ASSET=$(gh release view "$FIXED_TAG" --json assets -q '.assets[0].name' 2>/dev/null || true)
           echo "cur_asset=${CUR_ASSET:-none} new_apk=${NEW_APK}"
           if [ -n "$CUR_ASSET" ] && [ "$CUR_ASSET" = "$NEW_APK" ]; then
@@ -158,6 +176,7 @@ jobs:
             [ -n "$t" ] && gh release delete "$t" --yes --cleanup-tag >/dev/null 2>&1 || true
           done
           echo 'cleared'
+          gh release list --limit 100 || true
 
       - name: Publish with fixed tag and title
         if: steps.cmp.outputs.change == '1' && steps.same.outputs.same == '0'
