@@ -1,7 +1,7 @@
 name: publish-latest
 
 # 每小时检查；仅当 Dropbox 文件夹 zip 大小变化时才下载 1GB
-# Release tag 固定为 tasker，资产名为最新 APK 的完整文件名
+# Release 的 tag 与 title 都固定为 tasker，资产名为最新 APK 的完整文件名
 on:
   workflow_dispatch:
   schedule:
@@ -17,6 +17,7 @@ permissions:
 env:
   GH_REPO: CciniSix/tasker-apk
   FIXED_TAG: tasker
+  FIXED_TITLE: tasker
 
 jobs:
   keepalive:
@@ -101,18 +102,14 @@ jobs:
           if not apks:
               print('/none')
               print('NONE')
-              print('NONE')
           else:
               dt, name = apks[0]
-              base = name.split('/')[-1]
               print(name)
-              print(base)
-              print(base[:-4])
+              print(name.split('/')[-1])
           PY
           cat newest.txt
           echo "zip_path=$(sed -n '1p' newest.txt)" >> "$GITHUB_OUTPUT"
           echo "apk_name=$(sed -n '2p' newest.txt)" >> "$GITHUB_OUTPUT"
-          echo "apk_base=$(sed -n '3p' newest.txt)" >> "$GITHUB_OUTPUT"
 
       - name: Is APK already published
         if: steps.cmp.outputs.change == '1'
@@ -162,18 +159,17 @@ jobs:
           done
           echo 'cleared'
 
-      - name: Publish under fixed tag
+      - name: Publish with fixed tag and title
         if: steps.cmp.outputs.change == '1' && steps.same.outputs.same == '0'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           APK_NAME: ${{ steps.find.outputs.apk_name }}
-          APK_BASE: ${{ steps.find.outputs.apk_base }}
           ZIP_SIZE: ${{ steps.head.outputs.size }}
         run: |
           set -euo pipefail
           NOTES="Latest APK from Dropbox /Archive/Tasker-Direct | apk_name=${APK_NAME} | zip_size=${ZIP_SIZE}"
-          # tag 固定为 tasker；标题与资产名使用最新 APK 的完整文件名
-          gh release create "$FIXED_TAG" "$APK_NAME" --title "$APK_BASE" --notes "$NOTES"
+          # tag 和 title 都固定为 tasker；资产名保留最新 APK 的完整文件名
+          gh release create "$FIXED_TAG" "$APK_NAME" --title "$FIXED_TITLE" --notes "$NOTES"
           echo '=== final ==='
           gh release list --limit 100
           gh release view "$FIXED_TAG" --json tagName,name,assets -q '{tag:.tagName,title:.name,assets:[.assets[].name]}'
