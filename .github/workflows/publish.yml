@@ -2,6 +2,7 @@ name: publish-latest
 
 # 每小时检查；仅当 Dropbox 文件夹 zip 大小变化时才下载 1GB
 # Release 的 tag 与 title 都固定为 tasker，资产名为最新 APK 的完整文件名
+# 指纹存在仓库 state.json（不依赖 Release body，避免删 Release 丢指纹）
 on:
   workflow_dispatch:
   schedule:
@@ -18,8 +19,11 @@ env:
   GH_REPO: CciniSix/tasker-apk
   FIXED_TAG: tasker
   FIXED_TITLE: tasker
+  STATE_FILE: state.json
 
 jobs:
+  # 保活：GitHub 会在仓库 60 天无提交后自动禁用 schedule。
+  # 用 API 读写（不 clone），失败重试，间隔满 45 天就提交一次心跳。
   keepalive:
     runs-on: ubuntu-latest
     steps:
@@ -28,45 +32,75 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          # GitHub 会在仓库 60 天无提交后自动禁用 schedule。
-          # 只要间隔达到 45 天，就提交一次 .keepalive 时间戳，防止被禁用。
-          git clone --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/${GH_REPO}.git" repo
-          cd repo
-          LAST=$(git log -1 --format=%ct)
-          NOW=$(date +%s)
-          GAP=$(( (NOW - LAST) / 86400 ))
-          echo "last_commit_days_ago=$GAP"
-          if [ "$GAP" -lt 45 ]; then
-            echo "→ 距上次提交 ${GAP} 天，无需心跳"
+
+          api() { gh api "$@"; }
+
+          # 取最近一次提交时间（ISO8601）
+          LAST_ISO=$(api "repos/${GH_REPO}/commits?per_page=1" -q '.[0].commit.committer.date' 2>/dev/null || true)
+          if [ -z "$LAST_ISO" ] || [ "$LAST_ISO" = "null" ]; then
+            echo "无法获取最近提交时间，跳过本次保活"
             exit 0
           fi
-          echo "→ 已 ${GAP} 天无提交，写入心跳"
-          date -u +'%Y-%m-%dT%H:%M:%SZ' > .keepalive
-          git config user.name 'github-actions[bot]'
-          git config user.email 'github-actions[bot]@users.noreply.github.com'
-          git add .keepalive
-          git commit -m 'chore: keepalive heartbeat [skip ci]'
-          git push
-          echo 'heartbeat pushed'
+          LAST_TS=$(date -u -d "$LAST_ISO" +%s)
+          NOW_TS=$(date -u +%s)
+          GAP=$(( (NOW_TS - LAST_TS) / 86400 ))
+          echo "last_commit=${LAST_ISO} gap_days=${GAP}"
+
+          if [ "$GAP" -lt 45 ]; then
+            echo "距上次提交 ${GAP} 天，无需心跳"
+            exit 0
+          fi
+
+          echo "已 ${GAP} 天无提交，写入心跳（最多重试 3 次）"
+          STAMP=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
+          B64=$(printf 'heartbeat %s\n' "$STAMP" | base64 -w0)
+
+          SHA=$(api "repos/${GH_REPO}/contents/.keepalive" -q '.sha' 2>/dev/null || true)
+
+          ok=0
+          for i in 1 2 3; do
+            if [ -n "$SHA" ]; then
+              if api -X PUT "repos/${GH_REPO}/contents/.keepalive" \
+                   -f message='chore: keepalive heartbeat [skip ci]' \
+                   -f content="$B64" -f sha="$SHA" -f branch=main >/dev/null 2>&1; then ok=1; break; fi
+            else
+              if api -X PUT "repos/${GH_REPO}/contents/.keepalive" \
+                   -f message='chore: keepalive heartbeat [skip ci]' \
+                   -f content="$B64" -f branch=main >/dev/null 2>&1; then ok=1; break; fi
+            fi
+            echo "第 $i 次写入失败，重试..."
+            sleep 5
+            SHA=$(api "repos/${GH_REPO}/contents/.keepalive" -q '.sha' 2>/dev/null || true)
+          done
+          [ "$ok" = "1" ] && echo "heartbeat pushed" || { echo "heartbeat failed"; exit 1; }
 
   publish:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-
       - name: HEAD - zip size fingerprint
         id: head
         run: |
           set -euo pipefail
           UA='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
           U='https://www.dropbox.com/scl/fo/z1p8lmtbpxgy8l7n2clvi/APxk-esOa0RWUM6jeyFLAP4/Archive/Tasker-Direct?rlkey=7invuj96u4ccbldu10z6jgier&e=2&subfolder_nav_tracking=1&sort=desc&dl=1'
-          ZIPURL=$(curl -sS --max-time 90 -A "$UA" -o /dev/null -D - "$U" | tr -d '\r' | awk 'tolower($1)=="location:"{print $2}')
+
+          # 第一段：拿到 302 的 location（真实 zip 地址）
+          HDR=$(curl -sS --max-time 90 -A "$UA" -o /dev/null -D - "$U" || true)
+          ZIPURL=$(printf '%s' "$HDR" | tr -d '\r' | awk 'tolower($1)=="location:"{print $2}')
+
           CL=''
           if [ -n "$ZIPURL" ]; then
-            CL=$(curl -sSI --max-time 90 -A "$UA" "$ZIPURL" | tr -d '\r' | awk 'tolower($1)=="content-length:"{print $2}')
+            CL=$(curl -sSI --max-time 90 -A "$UA" "$ZIPURL" 2>/dev/null | tr -d '\r' \
+                 | awk 'tolower($1)=="content-length:"{print $2}' | tail -1 || true)
           fi
-          echo "zip_content_length=${CL:-empty}"
+
+          # 校验：必须是纯数字，否则视为无效指纹（下一步会走真实下载探测）
+          case "$CL" in
+            ''|*[!0-9]*) CL='' ; echo "warning: content-length 无效，指纹置空" ;;
+            *) echo "zip_content_length=$CL" ;;
+          esac
+
           echo "size=$CL" >> "$GITHUB_OUTPUT"
 
       - name: Compare fingerprint
@@ -76,14 +110,27 @@ jobs:
           NEW_SIZE: ${{ steps.head.outputs.size }}
         run: |
           set -euo pipefail
-          BODY=$(gh release view "$FIXED_TAG" --json body -q '.body' 2>/dev/null || true)
-          LAST_SIZE=$(printf '%s' "$BODY" | grep -o 'zip_size=[0-9]*' | head -1 | cut -d= -f2 || true)
+
+          # 从 state.json 读上一次的指纹（不依赖 Release body）
+          LAST_SIZE=''
+          STATE_B64=$(gh api "repos/${GH_REPO}/contents/${STATE_FILE}" -q '.content' 2>/dev/null || true)
+          if [ -n "$STATE_B64" ]; then
+            STATE=$(printf '%s' "$STATE_B64" | base64 -d 2>/dev/null || echo '{}')
+            LAST_SIZE=$(printf '%s' "$STATE" | python3 -c "import sys,json;print(json.load(sys.stdin).get('zip_size','') or '')" 2>/dev/null || true)
+          fi
+
           echo "LAST_SIZE=${LAST_SIZE:-none} NEW_SIZE=${NEW_SIZE:-none}"
-          if [ -z "$NEW_SIZE" ] || [ "$NEW_SIZE" != "$LAST_SIZE" ]; then
+
+          if [ -z "$NEW_SIZE" ]; then
+            # 取不到指纹：保守起见下载真实探测，下载后会用真实字节数重新立指纹
+            echo 'no valid size -> change=1 (download to probe)'
             echo 'change=1' >> "$GITHUB_OUTPUT"
-          else
+          elif [ "$NEW_SIZE" = "$LAST_SIZE" ]; then
             echo 'skip: size unchanged (0 download)'
             echo 'change=0' >> "$GITHUB_OUTPUT"
+          else
+            echo 'size changed -> download'
+            echo 'change=1' >> "$GITHUB_OUTPUT"
           fi
 
       - name: Download zip, find newest APK
@@ -93,7 +140,15 @@ jobs:
           set -euo pipefail
           UA='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
           U='https://www.dropbox.com/scl/fo/z1p8lmtbpxgy8l7n2clvi/APxk-esOa0RWUM6jeyFLAP4/Archive/Tasker-Direct?rlkey=7invuj96u4ccbldu10z6jgier&e=2&subfolder_nav_tracking=1&sort=desc&dl=1'
-          curl -sSL --max-time 1800 -A "$UA" -o folder.zip -w 'zip http=%{http_code} size=%{size_download}\n' "$U"
+
+          # 记录真实下载字节数，作为兜底指纹
+          REAL=$(curl -sSL --max-time 1800 -A "$UA" -o folder.zip -w '%{size_download}' "$U" || true)
+          echo "downloaded_bytes=$REAL"
+          case "$REAL" in
+            ''|*[!0-9]*) REAL='' ;;
+          esac
+          echo "real_size=$REAL" >> "$GITHUB_OUTPUT"
+
           python3 - <<'PY' > newest.txt
           import zipfile
           z = zipfile.ZipFile('folder.zip')
@@ -119,8 +174,19 @@ jobs:
           NEW_APK: ${{ steps.find.outputs.apk_name }}
         run: |
           set -euo pipefail
-          CUR_ASSET=$(gh release view "$FIXED_TAG" --json assets -q '.assets[0].name' 2>/dev/null || true)
-          echo "cur_asset=${CUR_ASSET:-none} new_apk=${NEW_APK}"
+
+          # 只取 .apk 资产，避免误取其它资产（用 python 解析，不依赖 jq 写法）
+          CUR_ASSET=$(gh release view "$FIXED_TAG" --json assets 2>/dev/null | python3 -c "
+          import sys, json
+          try:
+              d = json.load(sys.stdin)
+              apks = [a['name'] for a in d.get('assets', []) if a['name'].lower().endswith('.apk')]
+              print(apks[0] if apks else '')
+          except Exception:
+              print('')
+          " 2>/dev/null || true)
+          echo "cur_apk_asset=${CUR_ASSET:-none} new_apk=${NEW_APK}"
+
           if [ -n "$CUR_ASSET" ] && [ "$CUR_ASSET" = "$NEW_APK" ]; then
             echo 'same=1' >> "$GITHUB_OUTPUT"
           else
@@ -134,6 +200,10 @@ jobs:
           APK_NAME: ${{ steps.find.outputs.apk_name }}
         run: |
           set -euo pipefail
+          if [ -z "$APK_NAME" ] || [ "$APK_NAME" = "NONE" ]; then
+            echo "未找到 APK，终止"
+            exit 1
+          fi
           python3 - "$ZIP_PATH" "$APK_NAME" <<'PY'
           import sys, zipfile
           zp, apk = sys.argv[1], sys.argv[2]
@@ -148,41 +218,103 @@ jobs:
           ls -la "$APK_NAME"
           sha256sum "$APK_NAME"
 
-      - name: Delete all existing releases
+      # 关键：先上传新资产，成功后再清理旧资产。
+      # 任何时刻 Release 至少保留一个可下载的 APK，不会出现「零 Release」空窗。
+      - name: Publish (upload new asset first, then prune old)
+        if: steps.cmp.outputs.change == '1' && steps.same.outputs.same == '0'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APK_NAME: ${{ steps.find.outputs.apk_name }}
+        run: |
+          set -euo pipefail
+          NOTES="Latest APK from Dropbox /Archive/Tasker-Direct | apk_name=${APK_NAME}"
+
+          if gh release view "$FIXED_TAG" >/dev/null 2>&1; then
+            echo "release 已存在，先上传新资产"
+            gh release upload "$FIXED_TAG" "$APK_NAME" --clobber
+          else
+            echo "release 不存在，直接创建"
+            gh release create "$FIXED_TAG" "$APK_NAME" --title "$FIXED_TITLE" --notes "$NOTES"
+          fi
+
+          # 新资产已就绪，再删除其它 .apk 资产
+          gh release view "$FIXED_TAG" --json assets -q '.assets[].name' 2>/dev/null | while read -r a; do
+            [ -z "$a" ] && continue
+            [ "$a" = "$APK_NAME" ] && continue
+            case "$a" in
+              *.apk|*.APK) echo "removing old asset: $a"; gh release delete-asset "$FIXED_TAG" "$a" --yes || true ;;
+            esac
+          done
+
+          # 同步 title / notes
+          gh release edit "$FIXED_TAG" --title "$FIXED_TITLE" --notes "$NOTES"
+
+          echo '=== final ==='
+          gh release view "$FIXED_TAG" --json tagName,name,assets -q '{tag:.tagName,title:.name,assets:[.assets[].name]}'
+
+      # 清理 tag 不等于 tasker 的历史 release（保持只留一个）
+      - name: Prune other releases
         if: steps.cmp.outputs.change == '1' && steps.same.outputs.same == '0'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           gh release list --limit 100 --json tagName -q '.[].tagName' | while read -r t; do
-            [ -n "$t" ] && gh release delete "$t" --yes --cleanup-tag >/dev/null 2>&1 || true
+            [ -z "$t" ] && continue
+            [ "$t" = "$FIXED_TAG" ] && continue
+            echo "deleting stray release: $t"
+            gh release delete "$t" --yes --cleanup-tag || true
           done
-          echo 'cleared'
-          gh release list --limit 100 || true
-
-      - name: Publish with fixed tag and title
-        if: steps.cmp.outputs.change == '1' && steps.same.outputs.same == '0'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          APK_NAME: ${{ steps.find.outputs.apk_name }}
-          ZIP_SIZE: ${{ steps.head.outputs.size }}
-        run: |
-          set -euo pipefail
-          NOTES="Latest APK from Dropbox /Archive/Tasker-Direct | apk_name=${APK_NAME} | zip_size=${ZIP_SIZE}"
-          # tag 和 title 都固定为 tasker；资产名保留最新 APK 的完整文件名
-          gh release create "$FIXED_TAG" "$APK_NAME" --title "$FIXED_TITLE" --notes "$NOTES"
-          echo '=== final ==='
+          echo '=== releases after prune ==='
           gh release list --limit 100
-          gh release view "$FIXED_TAG" --json tagName,name,assets -q '{tag:.tagName,title:.name,assets:[.assets[].name]}'
 
-      - name: Refresh fingerprint (same APK)
-        if: steps.cmp.outputs.change == '1' && steps.same.outputs.same == '1'
+      # 写入指纹：优先 HEAD 的 Content-Length；若无效则用真实下载字节数
+      - name: Save fingerprint
+        if: steps.cmp.outputs.change == '1'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HEAD_SIZE: ${{ steps.head.outputs.size }}
+          REAL_SIZE: ${{ steps.find.outputs.real_size }}
           APK_NAME: ${{ steps.find.outputs.apk_name }}
-          ZIP_SIZE: ${{ steps.head.outputs.size }}
         run: |
           set -euo pipefail
-          NOTES="Latest APK from Dropbox /Archive/Tasker-Direct | apk_name=${APK_NAME} | zip_size=${ZIP_SIZE}"
-          gh release edit "$FIXED_TAG" --notes "$NOTES"
-          echo "fingerprint=${ZIP_SIZE} apk=${APK_NAME}"
+
+          SIZE="$HEAD_SIZE"
+          case "$SIZE" in
+            ''|*[!0-9]*) SIZE="$REAL_SIZE" ;;
+          esac
+          case "$SIZE" in
+            ''|*[!0-9]*) echo "warning: 无可用指纹，跳过写入"; exit 0 ;;
+          esac
+
+          if [ -z "$APK_NAME" ] || [ "$APK_NAME" = "NONE" ]; then
+            APK_NAME=''
+          fi
+
+          SIZE_V="$SIZE" APK_V="$APK_NAME" python3 -c "
+          import os, json
+          d = {'zip_size': int(os.environ['SIZE_V']), 'apk_name': os.environ['APK_V']}
+          open('state.json','w').write(json.dumps(d) + '\n')
+          "
+          cat state.json
+          B64=$(base64 -w0 state.json)
+
+          SHA=$(gh api "repos/${GH_REPO}/contents/${STATE_FILE}" -q '.sha' 2>/dev/null || true)
+
+          ok=0
+          for i in 1 2 3; do
+            if [ -n "$SHA" ]; then
+              if gh api -X PUT "repos/${GH_REPO}/contents/${STATE_FILE}" \
+                   -f message='chore: update fingerprint [skip ci]' \
+                   -f content="$B64" -f sha="$SHA" -f branch=main >/dev/null 2>&1; then ok=1; break; fi
+            else
+              if gh api -X PUT "repos/${GH_REPO}/contents/${STATE_FILE}" \
+                   -f message='chore: add fingerprint [skip ci]' \
+                   -f content="$B64" -f branch=main >/dev/null 2>&1; then ok=1; break; fi
+            fi
+            echo "第 $i 次写入 state.json 失败，重试..."
+            sleep 5
+            SHA=$(gh api "repos/${GH_REPO}/contents/${STATE_FILE}" -q '.sha' 2>/dev/null || true)
+          done
+
+          [ "$ok" = "1" ] && echo "fingerprint saved: $SIZE" || { echo "state.json 写入失败"; exit 1; }
