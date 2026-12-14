@@ -1,0 +1,64 @@
+name: probe3
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/probe3.yml']
+permissions:
+  contents: read
+jobs:
+  p:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: range test
+        run: |
+          python3 - <<'PY'
+          import urllib.request, struct, io, zipfile
+          UA='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+          S='https://www.dropbox.com/scl/fo/z1p8lmtbpxgy8l7n2clvi/APxk-esOa0RWUM6jeyFLAP4/Archive/Tasker-Direct?rlkey=7invuj96u4ccbldu10z6jgier&e=2&subfolder_nav_tracking=1&dl=1&sort=desc'
+          print('=== HEAD ===')
+          try:
+              req=urllib.request.Request(S, method='HEAD', headers={'User-Agent':UA})
+              r=urllib.request.urlopen(req, timeout=120)
+              print('status', r.status, 'len', r.headers.get('Content-Length'), 'ar', r.headers.get('Accept-Ranges'), 'te', r.headers.get('Content-Encoding'))
+          except Exception as e:
+              print('HEAD fail', type(e).__name__, e)
+          print('=== RANGE tail 256K ===')
+          try:
+              req=urllib.request.Request(S, headers={'User-Agent':UA, 'Range':'bytes=-262144'})
+              r=urllib.request.urlopen(req, timeout=120)
+              print('status', r.status, 'CR', r.headers.get('Content-Range'), 'len', r.headers.get('Content-Length'))
+              tail=r.read()
+              print('tail bytes', len(tail))
+              open('tail.bin','wb').write(tail)
+          except Exception as e:
+              print('RANGE fail', type(e).__name__, e)
+          print('=== try parse central dir from tail ===')
+          try:
+              data=open('tail.bin','rb').read()
+              # EOCD signature
+              idx=data.rfind(b'PK\x05\x06')
+              print('EOCD idx', idx)
+              if idx>=0:
+                  eocd=data[idx:idx+22]
+                  total=struct.unpack('<H', eocd[10:12])[0]
+                  cdsize=struct.unpack('<I', eocd[12:16])[0]
+                  cdoff=struct.unpack('<I', eocd[16:20])[0]
+                  print('entries', total, 'cdsize', cdsize, 'cdoff', cdoff)
+                  z64=data.rfind(b'PK\x06\x07')
+                  print('zip64_locator idx', z64)
+          except Exception as e:
+              print('parse fail', type(e).__name__, e)
+          print('=== single-file subpath download test ===')
+          F='https://www.dropbox.com/scl/fo/z1p8lmtbpxgy8l7n2clvi/APxk-esOa0RWUM6jeyFLAP4/Archive/Tasker-Direct/6.8.2-beta/Tasker-6.8.2-beta-20261210_1611.apk?rlkey=7invuj96u4ccbldu10z6jgier&e=2&dl=1'
+          try:
+              req=urllib.request.Request(F, headers={'User-Agent':UA})
+              r=urllib.request.urlopen(req, timeout=120)
+              print('file status', r.status, 'type', r.headers.get('Content-Type'), 'len', r.headers.get('Content-Length'))
+              b=r.read(1024)
+              print('first bytes', b[:8])
+          except Exception as e:
+              print('file fail', type(e).__name__, e)
+          PY
