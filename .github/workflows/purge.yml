@@ -1,0 +1,34 @@
+name: purge
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/purge.yml']
+permissions:
+  contents: write
+jobs:
+  p:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: delete debug files
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          KEEP='.github/workflows/publish.yml .github/workflows/purge.yml README.md'
+          # 删除所有 diag*/probe*/kick*/cleanup* workflow 和根目录 txt/json/html
+          for f in $(ls .github/workflows/); do
+            case "$f" in
+              publish.yml|purge.yml) ;;
+              *) git rm -q ".github/workflows/$f" || true ;;
+            esac
+          done
+          for f in *.txt *.json *.html *.zip *.bin *.apk; do
+            [ -e "$f" ] && git rm -q "$f" || true
+          done
+          git -c user.name=bot -c user.email=bot@x commit -m 'purge debug artifacts [skip ci]' || echo 'nothing'
+          git push || echo pushfail
+          echo '=== remaining ==='
+          ls -R .github/workflows
+          ls
