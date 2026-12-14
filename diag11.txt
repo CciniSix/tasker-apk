@@ -1,0 +1,51 @@
+RID=49220914370 STATE=completed failure 08613e5
+JOB publish failure
+   1 Set up job success
+   2 HEAD - zip size fingerprint success
+   3 Compare fingerprint success
+   4 Download zip, find newest APK success
+   5 Is tag current success
+   6 Extract newest APK success
+   7 Publish only newest failure
+   8 Refresh fingerprint skipped
+   9 Complete job success
+[36;1m        b = f.read(1<<20)[0m
+[36;1m        if not b: break[0m
+[36;1m        o.write(b)[0m
+[36;1mprint('extracted ->', tag + '.apk')[0m
+[36;1mPY[0m
+[36;1mls -la "$TAG.apk"[0m
+[36;1msha256sum "$TAG.apk"[0m
+shell: /usr/bin/bash -e {0}
+env:
+  ZIP_PATH: 6.8.2-beta/Tasker-6.8.2-beta-20261210_1611.apk
+  TAG: Tasker-6.8.2-beta-20261210_1611
+##[endgroup]
+extracted -> Tasker-6.8.2-beta-20261210_1611.apk
+-rw-r--r-- 1 runner runner 50441281 Dec 14 05:38 Tasker-6.8.2-beta-20261210_1611.apk
+5f10fb7e5980c01691f0f4b28e6e94b5394dbc25da38f16f0a0ab6fb744f642a  Tasker-6.8.2-beta-20261210_1611.apk
+﻿2026-12-14T05:38:46.4537007Z ##[group]Run set -euo pipefail
+[36;1mset -euo pipefail[0m
+[36;1mgh release list --limit 100 --json tagName -q '.[].tagName' | while read -r t; do[0m
+[36;1m  [ -n "$t" ] && gh release delete "$t" --yes --cleanup-tag || true[0m
+[36;1mdone[0m
+[36;1mNOTES="Latest APK from Dropbox /Archive/Tasker-Direct | zip_size=${ZIP_SIZE}"[0m
+[36;1mgh release create "$TAG" "$TAG.apk" --title "$TAG" --notes "$NOTES"[0m
+[36;1mgh release list --limit 100[0m
+shell: /usr/bin/bash -e {0}
+env:
+  GH_TOKEN: ***
+  TAG: Tasker-6.8.2-beta-20261210_1611
+  ZIP_SIZE: 1070963012
+##[endgroup]
+failed to run git: fatal: not a git repository (or any of the parent directories): .git
+##[error]Process completed with exit code 1.
+﻿2026-12-14T05:38:46.5255193Z Cleaning up orphan processes
+Evaluating publish.if
+Evaluating: success()
+Result: true
+Requested labels: ubuntu-latest
+Job defined at: CciniSix/tasker-apk/.github/workflows/publish.yml@refs/heads/main
+Waiting for a runner to pick up this job...
+Job is waiting for a hosted runner to come online.
+Job is about to start running on the hosted runner: GitHub Actions 1000000664
