@@ -17,6 +17,35 @@ env:
   GH_REPO: CciniSix/tasker-apk
 
 jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check gap and push heartbeat
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # GitHub 会在仓库 60 天无提交后自动禁用 schedule。
+          # 只要间隔达到 45 天，就提交一次 .keepalive 时间戳，防止被禁用。
+          git clone --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/${GH_REPO}.git" repo
+          cd repo
+          LAST=$(git log -1 --format=%ct)
+          NOW=$(date +%s)
+          GAP=$(( (NOW - LAST) / 86400 ))
+          echo "last_commit_days_ago=$GAP"
+          if [ "$GAP" -lt 45 ]; then
+            echo "→ 距上次提交 ${GAP} 天，无需心跳"
+            exit 0
+          fi
+          echo "→ 已 ${GAP} 天无提交，写入心跳"
+          date -u +'%Y-%m-%dT%H:%M:%SZ' > .keepalive
+          git config user.name 'github-actions[bot]'
+          git config user.email 'github-actions[bot]@users.noreply.github.com'
+          git add .keepalive
+          git commit -m 'chore: keepalive heartbeat [skip ci]'
+          git push
+          echo 'heartbeat pushed'
+
   publish:
     runs-on: ubuntu-latest
     timeout-minutes: 45
