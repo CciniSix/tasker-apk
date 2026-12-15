@@ -1,0 +1,147 @@
+name: dropbox-probe
+
+# 临时探测：验证 Dropbox API 的 Basic auth + shared_link 是否能枚举共享文件夹。
+# 仅手动触发。验证完可删除本文件。
+on:
+  workflow_dispatch:
+    inputs:
+      app_key:
+        description: 'Dropbox App Key'
+        required: true
+        type: string
+      app_secret:
+        description: 'Dropbox App Secret'
+        required: true
+        type: string
+      shared_link:
+        description: '共享文件夹链接（留空则用默认）'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  DEFAULT_LINK: 'https://www.dropbox.com/scl/fo/z1p8lmtbpxgy8l7n2clvi/APxk-esOa0RWUM6jeyFLAP4/Archive/Tasker-Direct?rlkey=7invuj96u4ccbldu10z6jgier&subfolder_nav_tracking=1&dl=0'
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Mask inputs
+        run: |
+          echo "::add-mask::${{ inputs.app_key }}"
+          echo "::add-mask::${{ inputs.app_secret }}"
+
+      - name: Basic auth + list shared folder
+        env:
+          APP_KEY: ${{ inputs.app_key }}
+          APP_SECRET: ${{ inputs.app_secret }}
+          IN_LINK: ${{ inputs.shared_link }}
+        run: |
+          set -uo pipefail
+          LINK="${IN_LINK:-$DEFAULT_LINK}"
+          echo "link_len=${#LINK}"
+
+          python3 - <<'PY'
+          import base64, json, os, urllib.request, urllib.error
+
+          key = os.environ['APP_KEY'].strip()
+          sec = os.environ['APP_SECRET'].strip()
+          link = os.environ['LINK'].strip()
+
+          def call(url, payload, auth_header, timeout=90):
+              req = urllib.request.Request(
+                  url, data=json.dumps(payload).encode(),
+                  headers={'Authorization': auth_header,
+                           'Content-Type': 'application/json'})
+              try:
+                  with urllib.request.urlopen(req, timeout=timeout) as r:
+                      return r.status, r.read().decode('utf-8', 'replace')
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read().decode('utf-8', 'replace')
+              except Exception as e:
+                  return -1, 'EXC: %s' % e
+
+          basic = 'Basic ' + base64.b64encode(f'{key}:{sec}'.encode()).decode()
+
+          # A. 先拿一个 app access token（比 Basic 更现代，兼容性更好）
+          print('=== A. oauth2/token (app auth) ===')
+          try:
+              req = urllib.request.Request(
+                  'https://api.dropboxapi.com/oauth2/token',
+                  data=b'grant_type=client_credentials',
+                  headers={'Authorization': basic,
+                           'Content-Type': 'application/x-www-form-urlencoded'})
+              with urllib.request.urlopen(req, timeout=60) as r:
+                  d = json.load(r)
+                  tok = d.get('access_token')
+                  print('  OK got app access_token, len=%d' % len(tok or ''))
+                  auths = [('bearer-app', 'Bearer ' + tok)]
+          except urllib.error.HTTPError as e:
+              body = e.read().decode('utf-8', 'replace')
+              print('  FAIL HTTP %s: %s' % (e.code, body[:400]))
+              auths = []
+          except Exception as e:
+              print('  FAIL: %s' % e)
+              auths = []
+
+          auths.append(('basic', basic))  # 兼容老方式，也试一把
+
+          payload = {'path': '', 'shared_link': {'url': link},
+                     'recursive': True, 'limit': 2000, 'include_deleted': False}
+
+          for name, hdr in auths:
+              print('=== B. files/list_folder (auth=%s) ===' % name)
+              st, body = call('https://api.dropboxapi.com/2/files/list_folder', payload, hdr)
+              print('  http=%s' % st)
+              if st == 200:
+                  try:
+                      d = json.loads(body)
+                  except Exception:
+                      print('  body:', body[:300]); continue
+                  ents = d.get('entries', [])
+                  print('  entries=%d has_more=%s' % (len(ents), d.get('has_more')))
+                  while d.get('has_more'):
+                      st2, b2 = call('https://api.dropboxapi.com/2/files/list_folder/continue',
+                                     {'cursor': d['cursor']}, hdr)
+                      if st2 != 200: break
+                      d = json.loads(b2)
+                      ents.extend(d.get('entries', []))
+                  apks = [e for e in ents if e.get('.tag')=='file' and e.get('name','').lower().endswith('.apk')]
+                  apks.sort(key=lambda e: e.get('server_modified',''), reverse=True)
+                  print('  total=%d apk=%d' % (len(ents), len(apks)))
+                  for e in apks[:5]:
+                      print('   * %s | %s bytes | %s' % (e.get('path_display'), e.get('size'), e.get('server_modified')))
+                  if apks:
+                      n = apks[0]
+                      print('NEWEST_PATH=%s' % n.get('path_display'))
+                      print('NEWEST_NAME=%s' % n['name'])
+                      print('NEWEST_SIZE=%s' % n.get('size'))
+                      print('::add-mask::%s' % n.get('path_display'))
+                      with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+                          f.write('ok=1\n')
+                          f.write('path=%s\n' % n.get('path_display'))
+                          f.write('name=%s\n' % n['name'])
+                  else:
+                      with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+                          f.write('ok=0\n')
+                  raise SystemExit(0)
+              else:
+                  print('  body:', body[:500])
+
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              f.write('ok=0\n')
+          print('::error::所有认证方式都失败，看上面 A/B 段的 HTTP 码与 body')
+          PY
+
+      - name: Try direct download (first 64 bytes only)
+        if: always()
+        env:
+          APP_KEY: ${{ inputs.app_key }}
+          APP_SECRET: ${{ inputs.app_secret }}
+        run: |
+          set -uo pipefail
+          echo '跳过（下载验证由 publish 工作流完成）'
