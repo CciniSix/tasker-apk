@@ -1,0 +1,21 @@
+name: edit-release-notes
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set release body to current APK name
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: tasker
+        run: |
+          set -euo pipefail
+          APK=$(gh release view "$TAG" --repo "$REPO" --json assets -q '.assets[] | select(.name|test("(?i)\\.apk$")) | .name' | head -1)
+          echo "apk=$APK"
+          [ -z "$APK" ] && { echo '无 APK 资产'; exit 1; }
+          gh release edit "$TAG" --repo "$REPO" --notes "$APK"
+          gh release view "$TAG" --repo "$REPO" --json name,body,assets -q '{name:.name,body:.body,assets:[.assets[].name]}'
