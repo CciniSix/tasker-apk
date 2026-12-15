@@ -2,6 +2,9 @@ name: publish-latest
 
 # 通过 Dropbox API + shared_link 枚举共享文件夹，只下载最新那一个 APK。
 # 不下载 1GB zip；认证用 client_credentials 换 app token（Basic key:secret）。
+#
+# 【已临时关闭定时】共享链接被 Dropbox 判为 restricted_content（限流封禁）。
+# 恢复方法：把下面 schedule 那一行的注释去掉即可（删掉 cron 前面的 "# "）。
 
 on:
   workflow_dispatch:
@@ -10,8 +13,8 @@ on:
         description: '忽略指纹，强制重新下载并上传'
         type: boolean
         default: false
-  schedule:
-    - cron: '0 */2 * * *'
+  # schedule:
+  #   - cron: '0 */2 * * *'
   push:
     branches: [main]
     paths:
