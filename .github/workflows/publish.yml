@@ -1,6 +1,9 @@
 name: publish-latest
 
 # Dropbox API + shared_link：递归扫版本子目录，取 mtime 最新的 APK 发布。
+# 触发流程：
+#   列目录找最新 -> 比指纹 -> (变了才) 下载 -> 覆盖上传 -> 清旧资产 -> 写指纹
+#   指纹没变：直接结束，不下载、不上传。
 # 关键实现细节（都是实测踩出来的）：
 #   1) 认证：Basic(key:secret) -> grant_type=client_credentials 换 app token
 #   2) shared_link 模式下不支持 recursive:true，必须逐层列
@@ -9,6 +12,8 @@ name: publish-latest
 #   5) 下载走 content.dropboxapi.com/2/sharing/get_shared_link_file（需 sharing.read）
 #   6) 版本目录数量不固定（新增/删除/改名/嵌套），完全按实际列举结果动态展开
 #   7) 任一目录读取失败即中止发布，避免拿旧目录的旧 APK 当最新版
+#   8) 不比对 Release 里是否已有同名资产：指纹变了就无条件下载 + --clobber 覆盖上传。
+#      这样同名文件内容被替换时（文件名不变、mtime 变）也能正确更新。
 
 on:
   workflow_dispatch:
@@ -302,32 +307,9 @@ jobs:
           PY
           ls -la "$APK_NAME" && sha256sum "$APK_NAME"
 
-      - name: Is already published
-        if: steps.cmp.outputs.skip == '0'
-        id: same
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          NEW_APK: ${{ steps.find.outputs.apk_name }}
-        run: |
-          set -euo pipefail
-          CUR=$(gh release view "$FIXED_TAG" --json assets 2>/dev/null | python3 -c "
-          import sys, json
-          try:
-              d = json.load(sys.stdin)
-              a = [x['name'] for x in d.get('assets', []) if x['name'].lower().endswith('.apk')]
-              print(a[0] if a else '')
-          except Exception:
-              print('')
-          " 2>/dev/null || true)
-          echo "cur=${CUR:-none} new=${NEW_APK}"
-          if [ -n "$CUR" ] && [ "$CUR" = "$NEW_APK" ]; then
-            echo 'same=1' >> "$GITHUB_OUTPUT"
-          else
-            echo 'same=0' >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Publish (new first, then prune)
-        if: steps.cmp.outputs.skip == '0' && steps.same.outputs.same == '0'
+        id: publish
+        if: steps.cmp.outputs.skip == '0'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           APK_NAME: ${{ steps.find.outputs.apk_name }}
@@ -350,7 +332,7 @@ jobs:
           gh release view "$FIXED_TAG" --json tagName,name,assets -q '{tag:.tagName,title:.name,assets:[.assets[].name]}'
 
       - name: Prune stray releases
-        if: steps.cmp.outputs.skip == '0' && steps.same.outputs.same == '0'
+        if: steps.cmp.outputs.skip == '0'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -361,8 +343,7 @@ jobs:
             echo "delete: $t"; gh release delete "$t" --yes --cleanup-tag || true
           done
 
-      # 指纹只需保证“与已发布资产一致”。不论是刚上传、还是资产已存在（same=1），
-      # 都必须写回，否则 state.json 会一直为空，导致每轮都重复下载同一个 APK。
+      # 指纹只在“确实上传成功”后写回，避免上传失败时留下假指纹导致下轮误判为已发布。
       - name: Save fingerprint
         if: steps.cmp.outputs.skip == '0'
         env:
@@ -371,15 +352,11 @@ jobs:
           A_SIZE: ${{ steps.find.outputs.apk_size }}
           A_MTIME: ${{ steps.find.outputs.apk_mtime }}
           A_PATH: ${{ steps.find.outputs.apk_path }}
-          SAME: ${{ steps.same.outputs.same }}
           PUBLISHED: ${{ steps.publish.outcome }}
         run: |
           set -euo pipefail
-          # 只有“确认该 APK 已在 Release 里”时才写指纹：
-          #   same=1  -> 资产名已一致
-          #   publish 成功 -> 刚上传完
-          if [ "$SAME" != "1" ] && [ "${PUBLISHED:-}" != "success" ]; then
-            echo "::warning::未确认发布成功（same=$SAME publish=${PUBLISHED:-none}），不写指纹，下轮重试"
+          if [ "${PUBLISHED:-}" != "success" ]; then
+            echo "::warning::发布未成功（publish=${PUBLISHED:-none}），不写指纹，下轮重试"
             exit 0
           fi
 
