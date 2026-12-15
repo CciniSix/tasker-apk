@@ -15,7 +15,7 @@ name: publish-latest
 #   8) 不比对 Release 里是否已有同名资产：指纹变了就无条件下载 + --clobber 覆盖上传。
 #      这样同名文件内容被替换时（文件名不变、mtime 变）也能正确更新。
 #   9) “最新”按版本号判定，不按文件时间：6.8.2 > 6.8.1 > 6.7.9，
-#      同级再比渠道（正式 > rc > beta > alpha > nightly），再比文件名里的构建时间戳。
+#      同级再比文件名里的构建时间戳（20261214_1447）。不区分正式版/beta 等渠道。
 #      这样即使旧版本被重新上传、mtime 变新，也不会把 Release 降级回旧版。
 #  10) 指纹比对用「文件名 + mtime」双条件，只看 mtime 会在换文件但时间相同时误判为未变。
 
@@ -204,8 +204,9 @@ jobs:
               raise SystemExit(0)
 
           # 判定“最新”用版本号，不用文件时间：
-          #   版本号（6.8.2 > 6.8.1 > 6.7.9） > 渠道（stable > rc > beta > alpha > nightly）
-          #   > 文件名里的构建时间戳（20261214_1447） > server_modified（兜底，仅用于同版本排序）
+          #   版本号（6.8.2 > 6.8.1 > 6.7.9） > 文件名里的构建时间戳（20261214_1447）
+          #   > server_modified（兜底，仅用于同版本排序）
+          # 不区分正式版/beta/rc 等渠道：同一版本号下谁构建时间新就用谁。
           # 这样即使有人把旧版本重新上传、把 mtime 变新，也不会被误判成最新而回退版本。
           def ver_key(e):
               name = e.get('name', '') or ''
@@ -214,15 +215,9 @@ jobs:
                    or re.search(r'(\d+\.\d+(?:\.\d+){0,2})', full))
               parts = [int(x) for x in m.group(1).split('.')] if m else []
               nums = tuple((parts + [0, 0, 0, 0])[:4])
-              low = (name + ' ' + full).lower()
-              rank = 4
-              for tag, r in (('nightly', 0), ('alpha', 1), ('beta', 2), ('rc', 3)):
-                  if re.search(r'[-_.]' + tag + r'(\b|[-_.0-9])', low):
-                      rank = r
-                      break
               d = re.search(r'(20\d{6})[_-]?(\d{3,4})?', name)
               stamp = (int(d.group(1)), int(d.group(2) or 0)) if d else (0, 0)
-              return (nums, rank, stamp, e.get('server_modified', '') or '')
+              return (nums, stamp, e.get('server_modified', '') or '')
 
           unparsed = [e for e in all_apks if ver_key(e)[0] == (0, 0, 0, 0)]
           if unparsed:
@@ -231,12 +226,12 @@ jobs:
                   print('   %s' % e.get('_full'))
 
           all_apks.sort(key=ver_key, reverse=True)
-          print('候选最新 3 个（版本号 > 渠道 > 构建时间）：')
+          print('候选最新 3 个（版本号 > 构建时间）：')
           for e in all_apks[:3]:
               k = ver_key(e)
-              print('   %s | %s | %s | ver=%s ch=%d build=%s' % (
+              print('   %s | %s | %s | ver=%s build=%s' % (
                   e['_full'], e.get('size'), e.get('server_modified'),
-                  '.'.join(str(x) for x in k[0]), k[1], k[2]))
+                  '.'.join(str(x) for x in k[0]), k[1]))
 
           n = all_apks[0]
           print('newest: %s' % n['_full'])
