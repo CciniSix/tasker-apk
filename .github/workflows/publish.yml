@@ -1,13 +1,19 @@
 name: publish-latest
 
-# 每 2 小时探测一次。只有确认指纹变化才下载（1GB）。
-# 重要：链接被 Dropbox 限流时（返回 HTML 错误页）直接跳过，不下载、不失败、不重试。
-# 背景：早期版本指纹失效时每轮都碟 1GB，把分享链接自己的限流打挂过。
+# 走 Dropbox API + shared_link：直接枚举共享文件夹，只下载最新的那一个 APK。
+# 不再打包下载 1GB（旧方案的限流风险源），也不再依赖用户 refresh_token。
+# 认证：Basic base64(APP_KEY:APP_SECRET)，App 里要有 files.metadata.read / files.content.read
+#
+# 需要的仓库 secret（Settings → Secrets and variables → Actions）：
+#   DROPBOX_APP_KEY
+#   DROPBOX_APP_SECRET
+# 可选 repository variable：
+#   DROPBOX_SHARED_LINK   共享文件夹链接（默认内置下面那一条）
 on:
   workflow_dispatch:
     inputs:
       force:
-        description: '忽略指纹强制重新下载'
+        description: '忽略指纹，强制重新下载并上传'
         type: boolean
         default: false
   schedule:
@@ -25,7 +31,7 @@ env:
   FIXED_TAG: tasker
   FIXED_TITLE: tasker
   STATE_FILE: state.json
-  MIN_ZIP_BYTES: '10485760'   # 小于 10MB 一定不是我们的 zip（链接失效时 Dropbox 回 ~260KB HTML）
+  DROPBOX_SHARED_LINK: ${{ vars.DROPBOX_SHARED_LINK || 'https://www.dropbox.com/scl/fo/z1p8lmtbpxgy8l7n2clvi/APxk-esOa0RWUM6jeyFLAP4/Archive/Tasker-Direct?rlkey=7invuj96u4ccbldu10z6jgier&subfolder_nav_tracking=1&dl=0' }}
 
 jobs:
   keepalive:
@@ -38,27 +44,21 @@ jobs:
           set -euo pipefail
           api() { gh api "$@"; }
           LAST_ISO=$(api "repos/${GH_REPO}/commits?per_page=1" -q '.[0].commit.committer.date' 2>/dev/null || true)
-          if [ -z "$LAST_ISO" ] || [ "$LAST_ISO" = "null" ]; then
-            echo "无法获取最近提交时间，跳过本次保活"; exit 0
-          fi
-          LAST_TS=$(date -u -d "$LAST_ISO" +%s)
-          NOW_TS=$(date -u +%s)
+          if [ -z "$LAST_ISO" ] || [ "$LAST_ISO" = "null" ]; then echo "无法获取提交时间，跳过"; exit 0; fi
+          LAST_TS=$(date -u -d "$LAST_ISO" +%s); NOW_TS=$(date -u +%s)
           GAP=$(( (NOW_TS - LAST_TS) / 86400 ))
           echo "last_commit=${LAST_ISO} gap_days=${GAP}"
-          if [ "$GAP" -lt 45 ]; then echo "距上次提交 ${GAP} 天，无需心跳"; exit 0; fi
-          echo "已 ${GAP} 天无提交，写入心跳"
-          STAMP=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
-          B64=$(printf 'heartbeat %s\n' "$STAMP" | base64 -w0)
+          if [ "$GAP" -lt 45 ]; then echo "无需心跳"; exit 0; fi
+          B64=$(printf 'heartbeat %s\n' "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" | base64 -w0)
           SHA=$(api "repos/${GH_REPO}/contents/.keepalive" -q '.sha' 2>/dev/null || true)
           ok=0
           for i in 1 2 3; do
             if [ -n "$SHA" ]; then
-              if api -X PUT "repos/${GH_REPO}/contents/.keepalive" -f message='chore: keepalive heartbeat [skip ci]' -f content="$B64" -f sha="$SHA" -f branch=main >/dev/null 2>&1; then ok=1; break; fi
+              if api -X PUT "repos/${GH_REPO}/contents/.keepalive" -f message='chore: keepalive [skip ci]' -f content="$B64" -f sha="$SHA" -f branch=main >/dev/null 2>&1; then ok=1; break; fi
             else
-              if api -X PUT "repos/${GH_REPO}/contents/.keepalive" -f message='chore: keepalive heartbeat [skip ci]' -f content="$B64" -f branch=main >/dev/null 2>&1; then ok=1; break; fi
+              if api -X PUT "repos/${GH_REPO}/contents/.keepalive" -f message='chore: keepalive [skip ci]' -f content="$B64" -f branch=main >/dev/null 2>&1; then ok=1; break; fi
             fi
-            echo "第 $i 次写入失败，重试..."; sleep 5
-            SHA=$(api "repos/${GH_REPO}/contents/.keepalive" -q '.sha' 2>/dev/null || true)
+            sleep 5; SHA=$(api "repos/${GH_REPO}/contents/.keepalive" -q '.sha' 2>/dev/null || true)
           done
           [ "$ok" = "1" ] && echo "heartbeat pushed" || { echo "heartbeat failed"; exit 1; }
 
@@ -66,117 +66,150 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      # 只做 HEAD 探测，拿指纹。拿不到就判定链接不可用，直接跳过（不下载）。
-      - name: Probe link (no download)
-        id: probe
+      - name: List shared folder, pick newest APK
+        id: find
+        env:
+          APP_KEY: ${{ secrets.DROPBOX_APP_KEY }}
+          APP_SECRET: ${{ secrets.DROPBOX_APP_SECRET }}
         run: |
           set -euo pipefail
-          UA='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
-          U='https://www.dropbox.com/scl/fo/z1p8lmtbpxgy8l7n2clvi/APxk-esOa0RWUM6jeyFLAP4/Archive/Tasker-Direct?rlkey=7invuj96u4ccbldu10z6jgier&e=2&subfolder_nav_tracking=1&sort=desc&dl=1'
+          if [ -z "${APP_KEY:-}" ] || [ -z "${APP_SECRET:-}" ]; then
+            echo "::error::缺 DROPBOX_APP_KEY / DROPBOX_APP_SECRET"; exit 1
+          fi
 
-          ZIPURL=''; CL=''; CT=''
-          for i in 1 2 3; do
-            HDR=$(curl -sS --max-time 60 -A "$UA" -o /dev/null -D - "$U" 2>/dev/null || true)
-            ZIPURL=$(printf '%s' "$HDR" | tr -d '\r' | awk 'tolower($1)=="location:"{print $2}')
-            if [ -n "$ZIPURL" ]; then
-              H2=$(curl -sSI --max-time 60 -A "$UA" "$ZIPURL" 2>/dev/null | tr -d '\r' || true)
-              CL=$(printf '%s' "$H2" | awk 'tolower($1)=="content-length:"{print $2}' | tail -1)
-              CT=$(printf '%s' "$H2" | awk 'tolower($1)=="content-type:"{print $2}' | tail -1)
-            fi
-            echo "try $i: content-length=${CL:-none} type=${CT:-none}"
-            case "$CL" in ''|*[!0-9]*) sleep 20; continue ;; esac
-            [ "$CL" -ge "$MIN_ZIP_BYTES" ] && break
-            echo "  content-length 过小（链接可能被限流），重试"
-            CL=''; sleep 30
-          done
+          python3 - <<'PY'
+          import base64, json, os, time, urllib.request, urllib.error
 
-          # 判定：拿不到合理 content-length 就不下载
-          OK=0
-          case "$CL" in
-            ''|*[!0-9]*) OK=0 ;;
-            *) [ "$CL" -ge "$MIN_ZIP_BYTES" ] && OK=1 ;;
-          esac
-          case "$CT" in
-            *text/html*) echo "content-type 是 HTML，链接被限流/失效"; OK=0 ;;
-          esac
+          key = os.environ['APP_KEY']; secret = os.environ['APP_SECRET']
+          link = os.environ['DROPBOX_SHARED_LINK']
+          auth = base64.b64encode(f'{key}:{secret}'.encode()).decode()
+          LIST = 'https://api.dropboxapi.com/2/files/list_folder'
+          CONT = 'https://api.dropboxapi.com/2/files/list_folder/continue'
 
-          echo "probe ok=$OK size=${CL:-none}"
-          [ "$OK" = "1" ] || echo '::warning::分享链接当前不可用（被限流/失效或返回 HTML），本次跳过下载。等链接恢复后再跑。'
-          {
-            echo "ok=$OK"
-            echo "size=$CL"
-            echo "zipurl=$ZIPURL"
-          } >> "$GITHUB_OUTPUT"
+          def call(url, payload, timeout=90):
+              req = urllib.request.Request(
+                  url, data=json.dumps(payload).encode(),
+                  headers={'Authorization': 'Basic ' + auth,
+                           'Content-Type': 'application/json'})
+              with urllib.request.urlopen(req, timeout=timeout) as r:
+                  return json.load(r)
+
+          entries = []
+          try:
+              res = call(LIST, {'path': '', 'shared_link': {'url': link},
+                                'recursive': True, 'limit': 2000,
+                                'include_deleted': False})
+          except urllib.error.HTTPError as e:
+              body = e.read().decode('utf-8', 'replace')[:600]
+              print('::error::list_folder 失败 HTTP %s: %s' % (e.code, body))
+              raise SystemExit(1)
+          except Exception as e:
+              print('::error::list_folder 异常: %s' % e)
+              raise SystemExit(1)
+
+          entries.extend(res.get('entries', []))
+          guard = 0
+          while res.get('has_more') and guard < 20:
+              guard += 1
+              res = call(CONT, {'cursor': res['cursor']})
+              entries.extend(res.get('entries', []))
+
+          apks = [e for e in entries
+                  if e.get('.tag') == 'file' and e.get('name', '').lower().endswith('.apk')]
+          apks.sort(key=lambda e: e.get('server_modified', ''), reverse=True)
+          print('total entries=%d, apk=%d' % (len(entries), len(apks)))
+
+          out = os.environ['GITHUB_OUTPUT']
+          if not apks:
+              print('::warning::共享目录里没有 APK')
+              with open(out, 'a') as f:
+                  for k in ('apk_name', 'apk_path', 'apk_size', 'apk_mtime'):
+                      f.write('%s=\n' % k)
+              raise SystemExit(0)
+
+          n = apks[0]
+          print('newest: %s | %s bytes | %s' % (
+              n['path_display'], n.get('size'), n.get('server_modified')))
+          with open(out, 'a') as f:
+              f.write('apk_name=%s\n' % n['name'])
+              f.write('apk_path=%s\n' % n['path_display'])
+              f.write('apk_size=%s\n' % n.get('size', ''))
+              f.write('apk_mtime=%s\n' % n.get('server_modified', ''))
+          PY
 
       - name: Compare fingerprint
         id: cmp
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PROBE_OK: ${{ steps.probe.outputs.ok }}
-          NEW_SIZE: ${{ steps.probe.outputs.size }}
+          NEW_NAME: ${{ steps.find.outputs.apk_name }}
+          NEW_SIZE: ${{ steps.find.outputs.apk_size }}
+          NEW_MTIME: ${{ steps.find.outputs.apk_mtime }}
           FORCE: ${{ inputs.force }}
         run: |
           set -euo pipefail
-
-          if [ "$PROBE_OK" != "1" ]; then
+          if [ -z "$NEW_NAME" ]; then
+            echo '::warning::未找到 APK，本次不做'
             echo 'skip=1' >> "$GITHUB_OUTPUT"; exit 0
           fi
           if [ "${FORCE:-false}" = "true" ]; then
             echo 'force -> 下载'; echo 'skip=0' >> "$GITHUB_OUTPUT"; exit 0
           fi
 
-          LAST_SIZE=''
-          STATE_B64=$(gh api "repos/${GH_REPO}/contents/${STATE_FILE}" -q '.content' 2>/dev/null || true)
-          if [ -n "$STATE_B64" ]; then
-            STATE=$(printf '%s' "$STATE_B64" | base64 -d 2>/dev/null || echo '{}')
-            LAST_SIZE=$(printf '%s' "$STATE" | python3 -c "import sys,json;print(json.load(sys.stdin).get('zip_size','') or '')" 2>/dev/null || true)
+          LAST=''
+          B64=$(gh api "repos/${GH_REPO}/contents/${STATE_FILE}" -q '.content' 2>/dev/null || true)
+          if [ -n "$B64" ]; then
+            S=$(printf '%s' "$B64" | base64 -d 2>/dev/null || echo '{}')
+            LAST=$(printf '%s' "$S" | python3 -c "import sys,json;print(json.load(sys.stdin).get('apk_mtime','') or '')" 2>/dev/null || true)
           fi
-
-          echo "last=${LAST_SIZE:-none} new=${NEW_SIZE}"
-          if [ "$NEW_SIZE" = "$LAST_SIZE" ]; then
-            echo 'size 未变，零下载'; echo 'skip=1' >> "$GITHUB_OUTPUT"
+          echo "last_mtime=${LAST:-none} new_mtime=${NEW_MTIME}"
+          if [ "$LAST" = "$NEW_MTIME" ]; then
+            echo '未变化，零下载'; echo 'skip=1' >> "$GITHUB_OUTPUT"
           else
-            echo 'size 变化，需要下载'; echo 'skip=0' >> "$GITHUB_OUTPUT"
+            echo '有更新，需要下载'; echo 'skip=0' >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Download zip, find newest APK
+      - name: Download newest APK (API, not web)
         if: steps.cmp.outputs.skip == '0'
-        id: find
         env:
-          ZIPURL: ${{ steps.probe.outputs.zipurl }}
-          EXPECT: ${{ steps.probe.outputs.size }}
+          APP_KEY: ${{ secrets.DROPBOX_APP_KEY }}
+          APP_SECRET: ${{ secrets.DROPBOX_APP_SECRET }}
+          APK_NAME: ${{ steps.find.outputs.apk_name }}
+          APK_PATH: ${{ steps.find.outputs.apk_path }}
+          APK_SIZE: ${{ steps.find.outputs.apk_size }}
         run: |
           set -euo pipefail
-          UA='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+          AUTH=$(printf '%s:%s' "$APP_KEY" "$APP_SECRET" | base64 -w0)
+          ARG=$(python3 -c "
+          import json, os
+          print(json.dumps({'url': os.environ['DROPBOX_SHARED_LINK'],
+                            'path': os.environ['APK_PATH']}))
+          ")
 
           ok=0
           for i in 1 2 3; do
-            REAL=$(curl -sSL --max-time 1800 -A "$UA" -o folder.zip -w '%{size_download}' "$ZIPURL" || true)
-            case "$REAL" in ''|*[!0-9]*) REAL='' ;; esac
-            echo "try $i: downloaded=${REAL:-none}"
-            if [ -n "$REAL" ] && [ "$(head -c 2 folder.zip)" = "PK" ]; then
-              ok=1; break
+            echo "try $i: downloading $APK_PATH"
+            if curl -sS --max-time 1800 -X POST \
+                 https://content.dropboxapi.com/2/sharing/get_shared_link_file \
+                 -H "Authorization: Basic $AUTH" \
+                 -H "Dropbox-API-Arg: $ARG" \
+                 -o "$APK_NAME"; then
+              if [ "$(head -c 2 "$APK_NAME" 2>/dev/null)" = "PK" ]; then
+                REAL=$(stat -c %s "$APK_NAME")
+                if [ -z "$APK_SIZE" ] || [ "$REAL" = "$APK_SIZE" ]; then
+                  echo "OK bytes=$REAL"; ok=1; break
+                fi
+                echo "体积不符 got=$REAL want=$APK_SIZE"
+              else
+                echo '不是 APK（首字节非 PK），响应：'
+                head -c 300 "$APK_NAME" 2>/dev/null || true; echo
+              fi
+            else
+              echo 'curld 失败'
             fi
-            echo "  不是 zip（首字节非 PK），等一下重试"
-            head -c 200 folder.zip 2>/dev/null || true; echo
-            sleep 30
+            sleep 15
           done
-          [ "$ok" = "1" ] || { echo '::error::下载到的不是 zip，放弃本轮（不写指纹，下轮会重试）'; exit 1; }
-
-          python3 - <<'PY' > newest.txt
-          import zipfile
-          z = zipfile.ZipFile('folder.zip')
-          apks = [(i.date_time, i.filename) for i in z.infolist() if i.filename.lower().endswith('.apk')]
-          apks.sort(key=lambda r: r[0], reverse=True)
-          if not apks:
-              print('/none'); print('NONE')
-          else:
-              dt, name = apks[0]
-              print(name); print(name.split('/')[-1])
-          PY
-          cat newest.txt
-          echo "zip_path=$(sed -n '1p' newest.txt)" >> "$GITHUB_OUTPUT"
-          echo "apk_name=$(sed -n '2p' newest.txt)" >> "$GITHUB_OUTPUT"
+          [ "$ok" = "1" ] || { echo '::error::APK 下载失败'; exit 1; }
+          sha256sum "$APK_NAME"
 
       - name: Is APK already published
         if: steps.cmp.outputs.skip == '0'
@@ -186,7 +219,7 @@ jobs:
           NEW_APK: ${{ steps.find.outputs.apk_name }}
         run: |
           set -euo pipefail
-          CUR_ASSET=$(gh release view "$FIXED_TAG" --json assets 2>/dev/null | python3 -c "
+          CUR=$(gh release view "$FIXED_TAG" --json assets 2>/dev/null | python3 -c "
           import sys, json
           try:
               d = json.load(sys.stdin)
@@ -195,57 +228,31 @@ jobs:
           except Exception:
               print('')
           " 2>/dev/null || true)
-          echo "cur=${CUR_ASSET:-none} new=${NEW_APK}"
-          if [ -n "$CUR_ASSET" ] && [ "$CUR_ASSET" = "$NEW_APK" ]; then
+          echo "cur=${CUR:-none} new=${NEW_APK}"
+          if [ -n "$CUR" ] && [ "$CUR" = "$NEW_APK" ]; then
             echo 'same=1' >> "$GITHUB_OUTPUT"
           else
             echo 'same=0' >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Extract newest APK
-        if: steps.cmp.outputs.skip == '0' && steps.same.outputs.same == '0'
-        env:
-          ZIP_PATH: ${{ steps.find.outputs.zip_path }}
-          APK_NAME: ${{ steps.find.outputs.apk_name }}
-        run: |
-          set -euo pipefail
-          if [ -z "$APK_NAME" ] || [ "$APK_NAME" = "NONE" ]; then
-            echo "未找到 APK，终止"; exit 1
-          fi
-          python3 - "$ZIP_PATH" "$APK_NAME" <<'PY'
-          import sys, zipfile
-          zp, apk = sys.argv[1], sys.argv[2]
-          z = zipfile.ZipFile('folder.zip')
-          with z.open(zp) as f, open(apk, 'wb') as o:
-              while True:
-                  b = f.read(1<<20)
-                  if not b: break
-                  o.write(b)
-          print('extracted ->', apk)
-          PY
-          ls -la "$APK_NAME"
-          sha256sum "$APK_NAME"
-
-      - name: Publish (upload new asset first, then prune old)
+      - name: Publish (upload new first, then prune old)
         if: steps.cmp.outputs.skip == '0' && steps.same.outputs.same == '0'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           APK_NAME: ${{ steps.find.outputs.apk_name }}
         run: |
           set -euo pipefail
-          NOTES="Latest APK from Dropbox /Archive/Tasker-Direct | apk_name=${APK_NAME}"
+          NOTES="Latest APK from Dropbox shared folder | apk_name=${APK_NAME}"
           if gh release view "$FIXED_TAG" >/dev/null 2>&1; then
-            echo "release 已存在，先上传新资产"
             gh release upload "$FIXED_TAG" "$APK_NAME" --clobber
           else
-            echo "release 不存在，直接创建"
             gh release create "$FIXED_TAG" "$APK_NAME" --title "$FIXED_TITLE" --notes "$NOTES"
           fi
           gh release view "$FIXED_TAG" --json assets -q '.assets[].name' 2>/dev/null | while read -r a; do
             [ -z "$a" ] && continue
             [ "$a" = "$APK_NAME" ] && continue
             case "$a" in
-              *.apk|*.APK) echo "removing old asset: $a"; gh release delete-asset "$FIXED_TAG" "$a" --yes || true ;;
+              *.apk|*.APK) echo "removing old: $a"; gh release delete-asset "$FIXED_TAG" "$a" --yes || true ;;
             esac
           done
           gh release edit "$FIXED_TAG" --title "$FIXED_TITLE" --notes "$NOTES"
@@ -261,26 +268,26 @@ jobs:
           gh release list --limit 100 --json tagName -q '.[].tagName' | while read -r t; do
             [ -z "$t" ] && continue
             [ "$t" = "$FIXED_TAG" ] && continue
-            echo "deleting stray release: $t"
+            echo "deleting stray: $t"
             gh release delete "$t" --yes --cleanup-tag || true
           done
-          echo '=== releases after prune ==='
-          gh release list --limit 100
 
       - name: Save fingerprint
         if: steps.cmp.outputs.skip == '0' && steps.same.outputs.same == '0'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          NEW_SIZE: ${{ steps.probe.outputs.size }}
-          APK_NAME: ${{ steps.find.outputs.apk_name }}
+          A_NAME: ${{ steps.find.outputs.apk_name }}
+          A_SIZE: ${{ steps.find.outputs.apk_size }}
+          A_MTIME: ${{ steps.find.outputs.apk_mtime }}
+          A_PATH: ${{ steps.find.outputs.apk_path }}
         run: |
           set -euo pipefail
-          case "$NEW_SIZE" in
-            ''|*[!0-9]*) echo "warning: 无有效指纹，跳过写入"; exit 0 ;;
-          esac
-          SIZE_V="$NEW_SIZE" APK_V="$APK_NAME" python3 -c "
+          NAME_V="$A_NAME" SIZE_V="$A_SIZE" MTIME_V="$A_MTIME" PATH_V="$A_PATH" python3 -c "
           import os, json
-          d = {'zip_size': int(os.environ['SIZE_V']), 'apk_name': os.environ['APK_V']}
+          d = {'apk_name': os.environ['NAME_V'],
+               'apk_size': int(os.environ['SIZE_V'] or 0),
+               'apk_mtime': os.environ['MTIME_V'],
+               'apk_path': os.environ['PATH_V']}
           open('state.json','w').write(json.dumps(d, ensure_ascii=False) + '\n')
           "
           cat state.json
@@ -293,7 +300,6 @@ jobs:
             else
               if gh api -X PUT "repos/${GH_REPO}/contents/${STATE_FILE}" -f message='chore: add fingerprint [skip ci]' -f content="$B64" -f branch=main >/dev/null 2>&1; then ok=1; break; fi
             fi
-            echo "第 $i 次写入 state.json 失败，重试..."; sleep 5
-            SHA=$(gh api "repos/${GH_REPO}/contents/${STATE_FILE}" -q '.sha' 2>/dev/null || true)
+            sleep 5; SHA=$(gh api "repos/${GH_REPO}/contents/${STATE_FILE}" -q '.sha' 2>/dev/null || true)
           done
-          [ "$ok" = "1" ] && echo "fingerprint saved: $NEW_SIZE" || { echo "state.json 写入失败"; exit 1; }
+          [ "$ok" = "1" ] && echo "fingerprint saved" || { echo 'state.json 写入失败'; exit 1; }
