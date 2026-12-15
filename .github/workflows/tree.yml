@@ -1,6 +1,6 @@
 name: dropbox-tree
 
-# 临时诊断：下钻版本子目录，列出 APK。
+# 临时诊断：用 name 拼路径下钻（shared_link 模式下 path_display 为 null）。
 on:
   workflow_dispatch:
 
@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - name: Walk versions
+      - name: Walk by name
         env:
           APP_KEY: ${{ secrets.DROPBOX_APP_KEY }}
           APP_SECRET: ${{ secrets.DROPBOX_APP_SECRET }}
@@ -38,7 +38,6 @@ jobs:
               with urllib.request.urlopen(req, timeout=60) as r:
                   tok = json.load(r).get('access_token') or ''
               if tok: hdr = 'Bearer ' + tok
-              print('auth ok')
           except Exception as e:
               print('token fail: %s' % e)
 
@@ -54,55 +53,44 @@ jobs:
               except Exception as e:
                   return -1, 'EXC: %s' % e
 
-          LIST = 'https://api.dropboxapi.com/2/files/list_folder'
-          CONT = 'https://api.dropboxapi.com/2/files/list_folder/continue'
-
           def list_dir(path):
-              # 已知可用：必传 path，limit 100，不传 include_deleted
               payload = {'path': path, 'shared_link': {'url': link},
                          'recursive': False, 'limit': 100}
-              st, b = post(LIST, payload)
+              st, b = post('https://api.dropboxapi.com/2/files/list_folder', payload)
               if st != 200:
                   return None, 'http=%s %s' % (st, b[:200])
-              d = json.loads(b)
-              out = list(d.get('entries', []))
-              g = 0
-              while d.get('has_more') and g < 50:
-                  g += 1
-                  st2, b2 = post(CONT, {'cursor': d['cursor']})
-                  if st2 != 200: break
-                  d = json.loads(b2)
-                  out.extend(d.get('entries', []))
-              return out, None
+              return json.loads(b).get('entries', []), None
 
-          # 根
           root, err = list_dir('')
           if err:
               print('root ERROR %s' % err); raise SystemExit(1)
           print('/ (%d)' % len(root))
 
           all_apks = []
-          for e in root:
-              if e.get('.tag') != 'folder':
-                  continue
-              name = e.get('name')
-              p = e.get('path_display') or e.get('path_lower')
-              sub, err = list_dir(p)
+          queue = [('', e.get('name')) for e in root if e.get('.tag')=='folder']
+          seen = set()
+          while queue and len(seen) < 60:
+              parent, name = queue.pop(0)
+              p = (parent + '/' + name) if parent else ('/' + name)
+              if p in seen: continue
+              seen.add(p)
+              ents, err = list_dir(p)
               if err:
-                  print('  %s ERROR %s' % (name, err)); continue
-              apks = [x for x in sub if x.get('.tag')=='file' and x.get('name','').lower().endswith('.apk')]
-              print('  [%s] %d entries, %d apk' % (name, len(sub), len(apks)))
+                  print('  %s ERROR %s' % (p, err)); continue
+              apks = [x for x in ents if x.get('.tag')=='file' and x.get('name','').lower().endswith('.apk')]
+              print('  %s -> %d entries, %d apk' % (p, len(ents), len(apks)))
               for x in apks:
                   print('     %s | %.2f MB | %s' % (
                       x.get('name'), (x.get('size') or 0)/1048576.0, x.get('server_modified')))
+                  x['_full'] = p + '/' + x.get('name')
                   all_apks.append(x)
-              for x in sub:
+              for x in ents:
                   if x.get('.tag') == 'folder':
-                      print('     [subdir] %s' % x.get('name'))
+                      queue.append((p, x.get('name')))
 
           all_apks.sort(key=lambda e: e.get('server_modified',''), reverse=True)
           print('=== SUMMARY apks=%d ===' % len(all_apks))
           for e in all_apks[:6]:
-              print('  * %s' % e.get('path_display'))
+              print('  * %s' % e['_full'])
               print('    size=%s mtime=%s' % (e.get('size'), e.get('server_modified')))
           PY
