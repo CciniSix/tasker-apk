@@ -1,10 +1,12 @@
 name: publish-latest
 
-# 通过 Dropbox API + shared_link 枚举共享文件夹，只下载最新那一个 APK。
-# 不下载 1GB zip；认证用 client_credentials 换 app token（Basic key:secret）。
-#
-# 【已临时关闭定时】共享链接被 Dropbox 判为 restricted_content（限流封禁）。
-# 恢复方法：把下面 schedule 那一行的注释去掉即可（删掉 cron 前面的 "# "）。
+# Dropbox API + shared_link：递归扫版本子目录，取 mtime 最新的 APK 发布。
+# 关键实现细节（都是实测踩出来的）：
+#   1) 认证：Basic(key:secret) -> grant_type=client_credentials 换 app token
+#   2) shared_link 模式下不支持 recursive:true，必须逐层列
+#   3) 根目录要传 path:''（且不能同时带 include_deleted，会报 Path is missing）
+#   4) shared_link 模式下子条目 path_display 为 null，必须用 name 自己拼路径
+#   5) 下载走 content.dropboxapi.com/2/sharing/get_shared_link_file（免 sharing.read 权限）
 
 on:
   workflow_dispatch:
@@ -13,8 +15,8 @@ on:
         description: '忽略指纹，强制重新下载并上传'
         type: boolean
         default: false
-  # schedule:
-  #   - cron: '0 */2 * * *'
+  schedule:
+    - cron: '0 */2 * * *'
   push:
     branches: [main]
     paths:
@@ -61,7 +63,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - name: List shared folder (breadth-first), pick newest APK
+      - name: Find newest APK in shared folder
         id: find
         env:
           APP_KEY: ${{ secrets.DROPBOX_APP_KEY }}
@@ -80,9 +82,12 @@ jobs:
           link = os.environ['DROPBOX_SHARED_LINK'].strip()
           out_file = os.environ['GITHUB_OUTPUT']
 
-          basic = 'Basic ' + base64.b64encode(f'{key}:{sec}'.encode()).decode()
+          def write_out(**kv):
+              with open(out_file, 'a') as f:
+                  for k, v in kv.items():
+                      f.write('%s=%s\n' % (k, v))
 
-          # 1) client_credentials -> app access token
+          basic = 'Basic ' + base64.b64encode(f'{key}:{sec}'.encode()).decode()
           hdr = basic
           try:
               req = urllib.request.Request(
@@ -98,7 +103,7 @@ jobs:
           except Exception as e:
               print('app token 失败，回落 Basic: %s' % e)
 
-          def call(url, payload, timeout=90):
+          def post(url, payload, timeout=90):
               req = urllib.request.Request(
                   url, data=json.dumps(payload).encode(),
                   headers={'Authorization': hdr, 'Content-Type': 'application/json'})
@@ -110,72 +115,69 @@ jobs:
               except Exception as e:
                   return -1, 'EXC: %s' % e
 
-          def list_once(path):
-              # 注意：shared_link 不支持 recursive:true，必须逐层翻
+          def list_dir(path):
+              # path 必传（根目录传空串）；不能带 include_deleted
               payload = {'path': path, 'shared_link': {'url': link},
-                         'recursive': False, 'limit': 2000, 'include_deleted': False}
-              st, body = call('https://api.dropboxapi.com/2/files/list_folder', payload)
+                         'recursive': False, 'limit': 100}
+              st, b = post('https://api.dropboxapi.com/2/files/list_folder', payload)
               if st != 200:
-                  return [], 'http=%s %s' % (st, body[:300])
-              d = json.loads(body)
+                  return None, 'http=%s %s' % (st, b[:200])
+              d = json.loads(b)
               out = list(d.get('entries', []))
               g = 0
               while d.get('has_more') and g < 50:
                   g += 1
-                  st2, b2 = call('https://api.dropboxapi.com/2/files/list_folder/continue',
+                  st2, b2 = post('https://api.dropboxapi.com/2/files/list_folder/continue',
                                  {'cursor': d['cursor']})
-                  if st2 != 200:
-                      return out, 'continue http=%s %s' % (st2, b2[:200])
+                  if st2 != 200: break
                   d = json.loads(b2)
                   out.extend(d.get('entries', []))
               return out, None
 
-          queue = ['']
-          all_entries = []
-          visited = set()
-          errors = []
-          while queue and len(visited) < 80:
-              cur = queue.pop(0)
-              if cur in visited:
-                  continue
-              visited.add(cur)
-              ents, err = list_once(cur)
-              if err:
-                  errors.append((cur, err)); print('  [%s] %s' % (cur or '/', err))
-                  continue
-              all_entries.extend(ents)
-              for e in ents:
-                  if e.get('.tag') == 'folder':
-                      queue.append(e.get('path_display') or e.get('path_lower'))
-
-          apks = [e for e in all_entries
-                  if e.get('.tag') == 'file' and e.get('name', '').lower().endswith('.apk')]
-          apks.sort(key=lambda e: e.get('server_modified', ''), reverse=True)
-          print('scanned=%d entries=%d apks=%d' % (len(visited), len(all_entries), len(apks)))
-
-          if not apks:
-              # 区分「链接被锁」和「真的没 APK」
-              restricted = [e for e in errors if 'restricted_content' in e[1]]
-              with open(out_file, 'a') as f:
-                  for k in ('apk_name', 'apk_path', 'apk_size', 'apk_mtime'):
-                      f.write('%s=\n' % k)
+          root, err = list_dir('')
+          if err:
+              restricted = 'restricted_content' in (err or '')
+              write_out(apk_name='', apk_path='', apk_size='', apk_mtime='')
               if restricted:
-                  print('::warning::共享链接内容被 Dropbox 限制（restricted_content），本轮跳过。等恢复后自动继续。')
+                  print('::warning::共享链接被 Dropbox 限制（restricted_content），本轮跳过')
                   raise SystemExit(0)
-              if errors and not all_entries:
-                  print('::error::枚举失败: %s' % errors[:3])
-                  raise SystemExit(1)
-              print('::warning::目录里没有 APK')
+              print('::error::列目录失败: %s' % err)
+              raise SystemExit(1)
+
+          # 广度优先，用 name 自己拼路径
+          all_apks = []
+          queue = [('', e.get('name')) for e in root if e.get('.tag') == 'folder']
+          seen = set()
+          errors = []
+          while queue and len(seen) < 60:
+              parent, name = queue.pop(0)
+              p = (parent + '/' + name) if parent else ('/' + name)
+              if p in seen: continue
+              seen.add(p)
+              ents, err = list_dir(p)
+              if err:
+                  errors.append((p, err)); print('  %s ERROR %s' % (p, err))
+                  continue
+              for x in ents:
+                  if x.get('.tag') == 'file' and x.get('name', '').lower().endswith('.apk'):
+                      x['_full'] = p + '/' + x.get('name')
+                      all_apks.append(x)
+                  elif x.get('.tag') == 'folder':
+                      queue.append((p, x.get('name')))
+
+          all_apks.sort(key=lambda e: e.get('server_modified', ''), reverse=True)
+          print('dirs=%d apks=%d' % (len(seen), len(all_apks)))
+
+          if not all_apks:
+              write_out(apk_name='', apk_path='', apk_size='', apk_mtime='')
+              print('::warning::例目录里没有 APK')
               raise SystemExit(0)
 
-          n = apks[0]
-          print('newest: %s | %s bytes | %s' % (
-              n.get('path_display'), n.get('size'), n.get('server_modified')))
-          with open(out_file, 'a') as f:
-              f.write('apk_name=%s\n' % n['name'])
-              f.write('apk_path=%s\n' % n.get('path_display', ''))
-              f.write('apk_size=%s\n' % n.get('size', ''))
-              f.write('apk_mtime=%s\n' % n.get('server_modified', ''))
+          n = all_apks[0]
+          print('newest: %s' % n['_full'])
+          print('  size=%s mtime=%s' % (n.get('size'), n.get('server_modified')))
+          write_out(apk_name=n['name'], apk_path=n['_full'],
+                    apk_size=n.get('size', ''), apk_mtime=n.get('server_modified', ''))
           PY
 
       - name: Compare fingerprint
@@ -217,7 +219,7 @@ jobs:
         run: |
           set -uo pipefail
           python3 - <<'PY'
-          import base64, json, os, urllib.request, urllib.error
+          import base64, json, os, time, urllib.request, urllib.error
 
           key = os.environ['APP_KEY'].strip(); sec = os.environ['APP_SECRET'].strip()
           link = os.environ['DROPBOX_SHARED_LINK'].strip()
@@ -248,11 +250,10 @@ jobs:
                   headers={'Authorization': hdr, 'Dropbox-API-Arg': arg})
               try:
                   with urllib.request.urlopen(req, timeout=1800) as r, open(name, 'wb') as f:
-                      total = 0
                       while True:
                           b = r.read(1 << 20)
                           if not b: break
-                          f.write(b); total += len(b)
+                          f.write(b)
                   with open(name, 'rb') as f:
                       magic = f.read(2)
                   sz = os.path.getsize(name)
@@ -267,7 +268,7 @@ jobs:
               except Exception as e:
                   last_err = str(e)
               print('  fail: %s' % last_err)
-              import time; time.sleep(15)
+              time.sleep(15)
 
           print('::error::下载失败: %s' % last_err)
           raise SystemExit(1)
