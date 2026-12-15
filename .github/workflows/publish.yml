@@ -1,6 +1,6 @@
 name: publish-latest
 
-# Dropbox API + shared_link：递归扫版本子目录，取 mtime 最新的 APK 发布。
+# Dropbox API + shared_link：递归扫版本子目录，取版本号最新的 APK 发布。
 # 触发流程：
 #   列目录找最新 -> 比指纹 -> (变了才) 下载 -> 覆盖上传 -> 清旧资产 -> 写指纹
 #   指纹没变：直接结束，不下载、不上传。
@@ -14,6 +14,10 @@ name: publish-latest
 #   7) 任一目录读取失败即中止发布，避免拿旧目录的旧 APK 当最新版
 #   8) 不比对 Release 里是否已有同名资产：指纹变了就无条件下载 + --clobber 覆盖上传。
 #      这样同名文件内容被替换时（文件名不变、mtime 变）也能正确更新。
+#   9) “最新”按版本号判定，不按文件时间：6.8.2 > 6.8.1 > 6.7.9，
+#      同级再比渠道（正式 > rc > beta > alpha > nightly），再比文件名里的构建时间戳。
+#      这样即使旧版本被重新上传、mtime 变新，也不会把 Release 降级回旧版。
+#  10) 指纹比对用「文件名 + mtime」双条件，只看 mtime 会在换文件但时间相同时误判为未变。
 
 on:
   workflow_dispatch:
@@ -82,7 +86,7 @@ jobs:
           fi
 
           python3 - <<'PY'
-          import base64, json, os, urllib.request, urllib.error
+          import base64, json, os, re, urllib.request, urllib.error
 
           key = os.environ['APP_KEY'].strip()
           sec = os.environ['APP_SECRET'].strip()
@@ -199,11 +203,40 @@ jobs:
               print('::warning::目录里没有 APK')
               raise SystemExit(0)
 
-          all_apks.sort(key=lambda e: e.get('server_modified', ''), reverse=True)
-          print('候选最新 3 个：')
+          # 判定“最新”用版本号，不用文件时间：
+          #   版本号（6.8.2 > 6.8.1 > 6.7.9） > 渠道（stable > rc > beta > alpha > nightly）
+          #   > 文件名里的构建时间戳（20261214_1447） > server_modified（兜底，仅用于同版本排序）
+          # 这样即使有人把旧版本重新上传、把 mtime 变新，也不会被误判成最新而回退版本。
+          def ver_key(e):
+              name = e.get('name', '') or ''
+              full = e.get('_full', '') or ''
+              m = (re.search(r'(\d+\.\d+(?:\.\d+){0,2})', name)
+                   or re.search(r'(\d+\.\d+(?:\.\d+){0,2})', full))
+              parts = [int(x) for x in m.group(1).split('.')] if m else []
+              nums = tuple((parts + [0, 0, 0, 0])[:4])
+              low = (name + ' ' + full).lower()
+              rank = 4
+              for tag, r in (('nightly', 0), ('alpha', 1), ('beta', 2), ('rc', 3)):
+                  if re.search(r'[-_.]' + tag + r'(\b|[-_.0-9])', low):
+                      rank = r
+                      break
+              d = re.search(r'(20\d{6})[_-]?(\d{3,4})?', name)
+              stamp = (int(d.group(1)), int(d.group(2) or 0)) if d else (0, 0)
+              return (nums, rank, stamp, e.get('server_modified', '') or '')
+
+          unparsed = [e for e in all_apks if ver_key(e)[0] == (0, 0, 0, 0)]
+          if unparsed:
+              print('::warning::有 %d 个 APK 文件名里没有版本号，排序时会排在最后：' % len(unparsed))
+              for e in unparsed[:5]:
+                  print('   %s' % e.get('_full'))
+
+          all_apks.sort(key=ver_key, reverse=True)
+          print('候选最新 3 个（版本号 > 渠道 > 构建时间）：')
           for e in all_apks[:3]:
-              print('   %s | %s | %s' % (
-                  e['_full'], e.get('size'), e.get('server_modified')))
+              k = ver_key(e)
+              print('   %s | %s | %s | ver=%s ch=%d build=%s' % (
+                  e['_full'], e.get('size'), e.get('server_modified'),
+                  '.'.join(str(x) for x in k[0]), k[1], k[2]))
 
           n = all_apks[0]
           print('newest: %s' % n['_full'])
@@ -227,14 +260,19 @@ jobs:
           if [ "${FORCE:-false}" = "true" ]; then
             echo 'force'; echo 'skip=0' >> "$GITHUB_OUTPUT"; exit 0
           fi
-          LAST=''
+          LAST_NAME=''; LAST=''
           B64=$(gh api "repos/${GH_REPO}/contents/${STATE_FILE}" -q '.content' 2>/dev/null || true)
           if [ -n "$B64" ]; then
             S=$(printf '%s' "$B64" | base64 -d 2>/dev/null || echo '{}')
+            LAST_NAME=$(printf '%s' "$S" | python3 -c "import sys,json;print(json.load(sys.stdin).get('apk_name','') or '')" 2>/dev/null || true)
             LAST=$(printf '%s' "$S" | python3 -c "import sys,json;print(json.load(sys.stdin).get('apk_mtime','') or '')" 2>/dev/null || true)
           fi
-          echo "last=${LAST:-none} new=${NEW_MTIME}"
-          if [ "$LAST" = "$NEW_MTIME" ]; then
+          echo "last=${LAST_NAME:-none}@${LAST:-none}"
+          echo "new =${NEW_NAME}@${NEW_MTIME}"
+          # 文件名与 mtime 都一致才算没变。
+          # 只看 mtime 不够：改成按版本号选最新后，同一个文件可能被重新上传换了 mtime，
+          # 也可能换了文件而 mtime 相同，两种都会误判。
+          if [ "$LAST" = "$NEW_MTIME" ] && [ "$LAST_NAME" = "$NEW_NAME" ]; then
             echo '未变化'; echo 'skip=1' >> "$GITHUB_OUTPUT"
           else
             echo 'change'; echo 'skip=0' >> "$GITHUB_OUTPUT"
