@@ -6,7 +6,9 @@ name: publish-latest
 #   2) shared_link 模式下不支持 recursive:true，必须逐层列
 #   3) 根目录要传 path:''（且不能同时带 include_deleted，会报 Path is missing）
 #   4) shared_link 模式下子条目 path_display 为 null，必须用 name 自己拼路径
-#   5) 下载走 content.dropboxapi.com/2/sharing/get_shared_link_file（免 sharing.read 权限）
+#   5) 下载走 content.dropboxapi.com/2/sharing/get_shared_link_file（需 sharing.read）
+#   6) 版本目录数量不固定（新增/删除/改名/嵌套），所以完全按实际列举结果动态展开
+#   7) 任一目录读取失败即中止发布，避免拿旧目录的旧 APK 当最新版
 
 on:
   workflow_dispatch:
@@ -144,12 +146,18 @@ jobs:
               print('::error::列目录失败: %s' % err)
               raise SystemExit(1)
 
-          # 广度优先，用 name 自己拼路径
+          # 广度优先，用 name 自己拼路径。
+          # 目录数量不固定，完全按实际列举结果动态展开。
+          # 关键：任何一个目录读失败都必须中止，否则会拿旧目录里的旧 APK 当最新发布。
           all_apks = []
           queue = [('', e.get('name')) for e in root if e.get('.tag') == 'folder']
           seen = set()
           errors = []
-          while queue and len(seen) < 60:
+          MAX_DIRS = 500
+          while queue:
+              if len(seen) >= MAX_DIRS:
+                  errors.append(('(max_dirs)', '超过 %d 个目录上限，中止以免漏扫' % MAX_DIRS))
+                  break
               parent, name = queue.pop(0)
               p = (parent + '/' + name) if parent else ('/' + name)
               if p in seen: continue
@@ -158,20 +166,39 @@ jobs:
               if err:
                   errors.append((p, err)); print('  %s ERROR %s' % (p, err))
                   continue
+              n_apk = 0
               for x in ents:
                   if x.get('.tag') == 'file' and x.get('name', '').lower().endswith('.apk'):
                       x['_full'] = p + '/' + x.get('name')
-                      all_apks.append(x)
+                      all_apks.append(x); n_apk += 1
                   elif x.get('.tag') == 'folder':
                       queue.append((p, x.get('name')))
+              print('  %-30s entries=%-4d apk=%d' % (p, len(ents), n_apk))
 
-          all_apks.sort(key=lambda e: e.get('server_modified', ''), reverse=True)
           print('dirs=%d apks=%d' % (len(seen), len(all_apks)))
+
+          if errors:
+              # 有目录没读到：结果不可信，不能发布。不写指纹，下轮重试。
+              restricted = any('restricted_content' in (e or '') for _, e in errors)
+              write_out(apk_name='', apk_path='', apk_size='', apk_mtime='')
+              if restricted:
+                  print('::warning::共享链接被 Dropbox 限制（restricted_content），本轮跳过')
+                  raise SystemExit(0)
+              print('::error::有 %d 个目录读取失败，结果不可信，本轮不发布：' % len(errors))
+              for p, e in errors[:10]:
+                  print('   %s -> %s' % (p, e))
+              raise SystemExit(1)
 
           if not all_apks:
               write_out(apk_name='', apk_path='', apk_size='', apk_mtime='')
-              print('::warning::例目录里没有 APK')
+              print('::warning::目录里没有 APK')
               raise SystemExit(0)
+
+          all_apks.sort(key=lambda e: e.get('server_modified', ''), reverse=True)
+          print('候选最新 3 个：')
+          for e in all_apks[:3]:
+              print('   %s | %s | %s' % (
+                  e['_full'], e.get('size'), e.get('server_modified')))
 
           n = all_apks[0]
           print('newest: %s' % n['_full'])
