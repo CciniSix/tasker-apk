@@ -1,14 +1,8 @@
 name: publish-latest
 
-# 走 Dropbox API + shared_link：直接枚举共享文件夹，只下载最新的那一个 APK。
-# 不再打包下载 1GB（旧方案的限流风险源），也不再依赖用户 refresh_token。
-# 认证：Basic base64(APP_KEY:APP_SECRET)，App 里要有 files.metadata.read / files.content.read
-#
-# 需要的仓库 secret（Settings → Secrets and variables → Actions）：
-#   DROPBOX_APP_KEY
-#   DROPBOX_APP_SECRET
-# 可选 repository variable：
-#   DROPBOX_SHARED_LINK   共享文件夹链接（默认内置下面那一条）
+# 通过 Dropbox API + shared_link 枚举共享文件夹，只下载最新那一个 APK。
+# 不下载 1GB zip；认证用 client_credentials 换 app token（Basic key:secret）。
+
 on:
   workflow_dispatch:
     inputs:
@@ -44,95 +38,139 @@ jobs:
           set -euo pipefail
           api() { gh api "$@"; }
           LAST_ISO=$(api "repos/${GH_REPO}/commits?per_page=1" -q '.[0].commit.committer.date' 2>/dev/null || true)
-          if [ -z "$LAST_ISO" ] || [ "$LAST_ISO" = "null" ]; then echo "无法获取提交时间，跳过"; exit 0; fi
-          LAST_TS=$(date -u -d "$LAST_ISO" +%s); NOW_TS=$(date -u +%s)
-          GAP=$(( (NOW_TS - LAST_TS) / 86400 ))
-          echo "last_commit=${LAST_ISO} gap_days=${GAP}"
-          if [ "$GAP" -lt 45 ]; then echo "无需心跳"; exit 0; fi
+          if [ -z "$LAST_ISO" ] || [ "$LAST_ISO" = "null" ]; then echo '跳过'; exit 0; fi
+          GAP=$(( ($(date -u +%s) - $(date -u -d "$LAST_ISO" +%s)) / 86400 ))
+          echo "gap_days=$GAP"
+          [ "$GAP" -lt 45 ] && exit 0
           B64=$(printf 'heartbeat %s\n' "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" | base64 -w0)
           SHA=$(api "repos/${GH_REPO}/contents/.keepalive" -q '.sha' 2>/dev/null || true)
-          ok=0
           for i in 1 2 3; do
             if [ -n "$SHA" ]; then
-              if api -X PUT "repos/${GH_REPO}/contents/.keepalive" -f message='chore: keepalive [skip ci]' -f content="$B64" -f sha="$SHA" -f branch=main >/dev/null 2>&1; then ok=1; break; fi
+              api -X PUT "repos/${GH_REPO}/contents/.keepalive" -f message='chore: keepalive [skip ci]' -f content="$B64" -f sha="$SHA" -f branch=main >/dev/null 2>&1 && exit 0
             else
-              if api -X PUT "repos/${GH_REPO}/contents/.keepalive" -f message='chore: keepalive [skip ci]' -f content="$B64" -f branch=main >/dev/null 2>&1; then ok=1; break; fi
+              api -X PUT "repos/${GH_REPO}/contents/.keepalive" -f message='chore: keepalive [skip ci]' -f content="$B64" -f branch=main >/dev/null 2>&1 && exit 0
             fi
             sleep 5; SHA=$(api "repos/${GH_REPO}/contents/.keepalive" -q '.sha' 2>/dev/null || true)
           done
-          [ "$ok" = "1" ] && echo "heartbeat pushed" || { echo "heartbeat failed"; exit 1; }
+          echo 'heartbeat failed'; exit 1
 
   publish:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - name: List shared folder, pick newest APK
+      - name: List shared folder (breadth-first), pick newest APK
         id: find
         env:
           APP_KEY: ${{ secrets.DROPBOX_APP_KEY }}
           APP_SECRET: ${{ secrets.DROPBOX_APP_SECRET }}
         run: |
-          set -euo pipefail
+          set -uo pipefail
           if [ -z "${APP_KEY:-}" ] || [ -z "${APP_SECRET:-}" ]; then
-            echo "::error::缺 DROPBOX_APP_KEY / DROPBOX_APP_SECRET"; exit 1
+            echo '::error::缺 DROPBOX_APP_KEY / DROPBOX_APP_SECRET'; exit 1
           fi
 
           python3 - <<'PY'
-          import base64, json, os, time, urllib.request, urllib.error
+          import base64, json, os, urllib.request, urllib.error
 
-          key = os.environ['APP_KEY']; secret = os.environ['APP_SECRET']
-          link = os.environ['DROPBOX_SHARED_LINK']
-          auth = base64.b64encode(f'{key}:{secret}'.encode()).decode()
-          LIST = 'https://api.dropboxapi.com/2/files/list_folder'
-          CONT = 'https://api.dropboxapi.com/2/files/list_folder/continue'
+          key = os.environ['APP_KEY'].strip()
+          sec = os.environ['APP_SECRET'].strip()
+          link = os.environ['DROPBOX_SHARED_LINK'].strip()
+          out_file = os.environ['GITHUB_OUTPUT']
+
+          basic = 'Basic ' + base64.b64encode(f'{key}:{sec}'.encode()).decode()
+
+          # 1) client_credentials -> app access token
+          hdr = basic
+          try:
+              req = urllib.request.Request(
+                  'https://api.dropboxapi.com/oauth2/token',
+                  data=b'grant_type=client_credentials',
+                  headers={'Authorization': basic,
+                           'Content-Type': 'application/x-www-form-urlencoded'})
+              with urllib.request.urlopen(req, timeout=60) as r:
+                  tok = json.load(r).get('access_token') or ''
+              if tok:
+                  hdr = 'Bearer ' + tok
+                  print('auth: bearer-app')
+          except Exception as e:
+              print('app token 失败，回落 Basic: %s' % e)
 
           def call(url, payload, timeout=90):
               req = urllib.request.Request(
                   url, data=json.dumps(payload).encode(),
-                  headers={'Authorization': 'Basic ' + auth,
-                           'Content-Type': 'application/json'})
-              with urllib.request.urlopen(req, timeout=timeout) as r:
-                  return json.load(r)
+                  headers={'Authorization': hdr, 'Content-Type': 'application/json'})
+              try:
+                  with urllib.request.urlopen(req, timeout=timeout) as r:
+                      return r.status, r.read().decode('utf-8', 'replace')
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read().decode('utf-8', 'replace')
+              except Exception as e:
+                  return -1, 'EXC: %s' % e
 
-          entries = []
-          try:
-              res = call(LIST, {'path': '', 'shared_link': {'url': link},
-                                'recursive': True, 'limit': 2000,
-                                'include_deleted': False})
-          except urllib.error.HTTPError as e:
-              body = e.read().decode('utf-8', 'replace')[:600]
-              print('::error::list_folder 失败 HTTP %s: %s' % (e.code, body))
-              raise SystemExit(1)
-          except Exception as e:
-              print('::error::list_folder 异常: %s' % e)
-              raise SystemExit(1)
+          def list_once(path):
+              # 注意：shared_link 不支持 recursive:true，必须逐层翻
+              payload = {'path': path, 'shared_link': {'url': link},
+                         'recursive': False, 'limit': 2000, 'include_deleted': False}
+              st, body = call('https://api.dropboxapi.com/2/files/list_folder', payload)
+              if st != 200:
+                  return [], 'http=%s %s' % (st, body[:300])
+              d = json.loads(body)
+              out = list(d.get('entries', []))
+              g = 0
+              while d.get('has_more') and g < 50:
+                  g += 1
+                  st2, b2 = call('https://api.dropboxapi.com/2/files/list_folder/continue',
+                                 {'cursor': d['cursor']})
+                  if st2 != 200:
+                      return out, 'continue http=%s %s' % (st2, b2[:200])
+                  d = json.loads(b2)
+                  out.extend(d.get('entries', []))
+              return out, None
 
-          entries.extend(res.get('entries', []))
-          guard = 0
-          while res.get('has_more') and guard < 20:
-              guard += 1
-              res = call(CONT, {'cursor': res['cursor']})
-              entries.extend(res.get('entries', []))
+          queue = ['']
+          all_entries = []
+          visited = set()
+          errors = []
+          while queue and len(visited) < 80:
+              cur = queue.pop(0)
+              if cur in visited:
+                  continue
+              visited.add(cur)
+              ents, err = list_once(cur)
+              if err:
+                  errors.append((cur, err)); print('  [%s] %s' % (cur or '/', err))
+                  continue
+              all_entries.extend(ents)
+              for e in ents:
+                  if e.get('.tag') == 'folder':
+                      queue.append(e.get('path_display') or e.get('path_lower'))
 
-          apks = [e for e in entries
+          apks = [e for e in all_entries
                   if e.get('.tag') == 'file' and e.get('name', '').lower().endswith('.apk')]
           apks.sort(key=lambda e: e.get('server_modified', ''), reverse=True)
-          print('total entries=%d, apk=%d' % (len(entries), len(apks)))
+          print('scanned=%d entries=%d apks=%d' % (len(visited), len(all_entries), len(apks)))
 
-          out = os.environ['GITHUB_OUTPUT']
           if not apks:
-              print('::warning::共享目录里没有 APK')
-              with open(out, 'a') as f:
+              # 区分「链接被锁」和「真的没 APK」
+              restricted = [e for e in errors if 'restricted_content' in e[1]]
+              with open(out_file, 'a') as f:
                   for k in ('apk_name', 'apk_path', 'apk_size', 'apk_mtime'):
                       f.write('%s=\n' % k)
+              if restricted:
+                  print('::warning::共享链接内容被 Dropbox 限制（restricted_content），本轮跳过。等恢复后自动继续。')
+                  raise SystemExit(0)
+              if errors and not all_entries:
+                  print('::error::枚举失败: %s' % errors[:3])
+                  raise SystemExit(1)
+              print('::warning::目录里没有 APK')
               raise SystemExit(0)
 
           n = apks[0]
           print('newest: %s | %s bytes | %s' % (
-              n['path_display'], n.get('size'), n.get('server_modified')))
-          with open(out, 'a') as f:
+              n.get('path_display'), n.get('size'), n.get('server_modified')))
+          with open(out_file, 'a') as f:
               f.write('apk_name=%s\n' % n['name'])
-              f.write('apk_path=%s\n' % n['path_display'])
+              f.write('apk_path=%s\n' % n.get('path_display', ''))
               f.write('apk_size=%s\n' % n.get('size', ''))
               f.write('apk_mtime=%s\n' % n.get('server_modified', ''))
           PY
@@ -142,33 +180,30 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           NEW_NAME: ${{ steps.find.outputs.apk_name }}
-          NEW_SIZE: ${{ steps.find.outputs.apk_size }}
           NEW_MTIME: ${{ steps.find.outputs.apk_mtime }}
           FORCE: ${{ inputs.force }}
         run: |
           set -euo pipefail
           if [ -z "$NEW_NAME" ]; then
-            echo '::warning::未找到 APK，本次不做'
             echo 'skip=1' >> "$GITHUB_OUTPUT"; exit 0
           fi
           if [ "${FORCE:-false}" = "true" ]; then
-            echo 'force -> 下载'; echo 'skip=0' >> "$GITHUB_OUTPUT"; exit 0
+            echo 'force'; echo 'skip=0' >> "$GITHUB_OUTPUT"; exit 0
           fi
-
           LAST=''
           B64=$(gh api "repos/${GH_REPO}/contents/${STATE_FILE}" -q '.content' 2>/dev/null || true)
           if [ -n "$B64" ]; then
             S=$(printf '%s' "$B64" | base64 -d 2>/dev/null || echo '{}')
             LAST=$(printf '%s' "$S" | python3 -c "import sys,json;print(json.load(sys.stdin).get('apk_mtime','') or '')" 2>/dev/null || true)
           fi
-          echo "last_mtime=${LAST:-none} new_mtime=${NEW_MTIME}"
+          echo "last=${LAST:-none} new=${NEW_MTIME}"
           if [ "$LAST" = "$NEW_MTIME" ]; then
-            echo '未变化，零下载'; echo 'skip=1' >> "$GITHUB_OUTPUT"
+            echo '未变化'; echo 'skip=1' >> "$GITHUB_OUTPUT"
           else
-            echo '有更新，需要下载'; echo 'skip=0' >> "$GITHUB_OUTPUT"
+            echo 'change'; echo 'skip=0' >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Download newest APK (API, not web)
+      - name: Download newest APK via API
         if: steps.cmp.outputs.skip == '0'
         env:
           APP_KEY: ${{ secrets.DROPBOX_APP_KEY }}
@@ -177,41 +212,66 @@ jobs:
           APK_PATH: ${{ steps.find.outputs.apk_path }}
           APK_SIZE: ${{ steps.find.outputs.apk_size }}
         run: |
-          set -euo pipefail
-          AUTH=$(printf '%s:%s' "$APP_KEY" "$APP_SECRET" | base64 -w0)
-          ARG=$(python3 -c "
-          import json, os
-          print(json.dumps({'url': os.environ['DROPBOX_SHARED_LINK'],
-                            'path': os.environ['APK_PATH']}))
-          ")
+          set -uo pipefail
+          python3 - <<'PY'
+          import base64, json, os, urllib.request, urllib.error
 
-          ok=0
-          for i in 1 2 3; do
-            echo "try $i: downloading $APK_PATH"
-            if curl -sS --max-time 1800 -X POST \
-                 https://content.dropboxapi.com/2/sharing/get_shared_link_file \
-                 -H "Authorization: Basic $AUTH" \
-                 -H "Dropbox-API-Arg: $ARG" \
-                 -o "$APK_NAME"; then
-              if [ "$(head -c 2 "$APK_NAME" 2>/dev/null)" = "PK" ]; then
-                REAL=$(stat -c %s "$APK_NAME")
-                if [ -z "$APK_SIZE" ] || [ "$REAL" = "$APK_SIZE" ]; then
-                  echo "OK bytes=$REAL"; ok=1; break
-                fi
-                echo "体积不符 got=$REAL want=$APK_SIZE"
-              else
-                echo '不是 APK（首字节非 PK），响应：'
-                head -c 300 "$APK_NAME" 2>/dev/null || true; echo
-              fi
-            else
-              echo 'curld 失败'
-            fi
-            sleep 15
-          done
-          [ "$ok" = "1" ] || { echo '::error::APK 下载失败'; exit 1; }
-          sha256sum "$APK_NAME"
+          key = os.environ['APP_KEY'].strip(); sec = os.environ['APP_SECRET'].strip()
+          link = os.environ['DROPBOX_SHARED_LINK'].strip()
+          name = os.environ['APK_NAME']; path = os.environ['APK_PATH']
+          want = os.environ.get('APK_SIZE') or ''
+          basic = 'Basic ' + base64.b64encode(f'{key}:{sec}'.encode()).decode()
 
-      - name: Is APK already published
+          hdr = basic
+          try:
+              req = urllib.request.Request(
+                  'https://api.dropboxapi.com/oauth2/token',
+                  data=b'grant_type=client_credentials',
+                  headers={'Authorization': basic,
+                           'Content-Type': 'application/x-www-form-urlencoded'})
+              with urllib.request.urlopen(req, timeout=60) as r:
+                  tok = json.load(r).get('access_token') or ''
+              if tok: hdr = 'Bearer ' + tok
+          except Exception as e:
+              print('token 失败: %s' % e)
+
+          arg = json.dumps({'url': link, 'path': path})
+          last_err = ''
+          for i in range(1, 4):
+              print('try %d: %s' % (i, path))
+              req = urllib.request.Request(
+                  'https://content.dropboxapi.com/2/sharing/get_shared_link_file',
+                  data=b'',
+                  headers={'Authorization': hdr, 'Dropbox-API-Arg': arg})
+              try:
+                  with urllib.request.urlopen(req, timeout=1800) as r, open(name, 'wb') as f:
+                      total = 0
+                      while True:
+                          b = r.read(1 << 20)
+                          if not b: break
+                          f.write(b); total += len(b)
+                  with open(name, 'rb') as f:
+                      magic = f.read(2)
+                  sz = os.path.getsize(name)
+                  if magic != b'PK':
+                      last_err = '不是 APK（首字节 %r）' % magic
+                  elif want and str(sz) != str(want):
+                      last_err = '体积不符 %s != %s' % (sz, want)
+                  else:
+                      print('OK bytes=%d' % sz); raise SystemExit(0)
+              except urllib.error.HTTPError as e:
+                  last_err = 'HTTP %s %s' % (e.code, e.read().decode('utf-8','replace')[:300])
+              except Exception as e:
+                  last_err = str(e)
+              print('  fail: %s' % last_err)
+              import time; time.sleep(15)
+
+          print('::error::下载失败: %s' % last_err)
+          raise SystemExit(1)
+          PY
+          ls -la "$APK_NAME" && sha256sum "$APK_NAME"
+
+      - name: Is already published
         if: steps.cmp.outputs.skip == '0'
         id: same
         env:
@@ -223,8 +283,8 @@ jobs:
           import sys, json
           try:
               d = json.load(sys.stdin)
-              apks = [a['name'] for a in d.get('assets', []) if a['name'].lower().endswith('.apk')]
-              print(apks[0] if apks else '')
+              a = [x['name'] for x in d.get('assets', []) if x['name'].lower().endswith('.apk')]
+              print(a[0] if a else '')
           except Exception:
               print('')
           " 2>/dev/null || true)
@@ -235,14 +295,14 @@ jobs:
             echo 'same=0' >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Publish (upload new first, then prune old)
+      - name: Publish (new first, then prune)
         if: steps.cmp.outputs.skip == '0' && steps.same.outputs.same == '0'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           APK_NAME: ${{ steps.find.outputs.apk_name }}
         run: |
           set -euo pipefail
-          NOTES="Latest APK from Dropbox shared folder | apk_name=${APK_NAME}"
+          NOTES="Latest APK | ${APK_NAME}"
           if gh release view "$FIXED_TAG" >/dev/null 2>&1; then
             gh release upload "$FIXED_TAG" "$APK_NAME" --clobber
           else
@@ -252,14 +312,13 @@ jobs:
             [ -z "$a" ] && continue
             [ "$a" = "$APK_NAME" ] && continue
             case "$a" in
-              *.apk|*.APK) echo "removing old: $a"; gh release delete-asset "$FIXED_TAG" "$a" --yes || true ;;
+              *.apk|*.APK) echo "rm old: $a"; gh release delete-asset "$FIXED_TAG" "$a" --yes || true ;;
             esac
           done
           gh release edit "$FIXED_TAG" --title "$FIXED_TITLE" --notes "$NOTES"
-          echo '=== final ==='
           gh release view "$FIXED_TAG" --json tagName,name,assets -q '{tag:.tagName,title:.name,assets:[.assets[].name]}'
 
-      - name: Prune other releases
+      - name: Prune stray releases
         if: steps.cmp.outputs.skip == '0' && steps.same.outputs.same == '0'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -268,8 +327,7 @@ jobs:
           gh release list --limit 100 --json tagName -q '.[].tagName' | while read -r t; do
             [ -z "$t" ] && continue
             [ "$t" = "$FIXED_TAG" ] && continue
-            echo "deleting stray: $t"
-            gh release delete "$t" --yes --cleanup-tag || true
+            echo "delete: $t"; gh release delete "$t" --yes --cleanup-tag || true
           done
 
       - name: Save fingerprint
@@ -293,13 +351,12 @@ jobs:
           cat state.json
           B64=$(base64 -w0 state.json)
           SHA=$(gh api "repos/${GH_REPO}/contents/${STATE_FILE}" -q '.sha' 2>/dev/null || true)
-          ok=0
           for i in 1 2 3; do
             if [ -n "$SHA" ]; then
-              if gh api -X PUT "repos/${GH_REPO}/contents/${STATE_FILE}" -f message='chore: update fingerprint [skip ci]' -f content="$B64" -f sha="$SHA" -f branch=main >/dev/null 2>&1; then ok=1; break; fi
+              gh api -X PUT "repos/${GH_REPO}/contents/${STATE_FILE}" -f message='chore: update fingerprint [skip ci]' -f content="$B64" -f sha="$SHA" -f branch=main >/dev/null 2>&1 && echo saved && exit 0
             else
-              if gh api -X PUT "repos/${GH_REPO}/contents/${STATE_FILE}" -f message='chore: add fingerprint [skip ci]' -f content="$B64" -f branch=main >/dev/null 2>&1; then ok=1; break; fi
+              gh api -X PUT "repos/${GH_REPO}/contents/${STATE_FILE}" -f message='chore: add fingerprint [skip ci]' -f content="$B64" -f branch=main >/dev/null 2>&1 && echo saved && exit 0
             fi
             sleep 5; SHA=$(gh api "repos/${GH_REPO}/contents/${STATE_FILE}" -q '.sha' 2>/dev/null || true)
           done
-          [ "$ok" = "1" ] && echo "fingerprint saved" || { echo 'state.json 写入失败'; exit 1; }
+          echo 'state.json 写入失败'; exit 1
