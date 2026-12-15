@@ -1,6 +1,6 @@
 name: dropbox-tree
 
-# 临时诊断：测试 list_folder 各种参数组合，找出能列根目录的写法。
+# 临时诊断：下钻版本子目录，列出 APK。
 on:
   workflow_dispatch:
 
@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - name: Variant matrix
+      - name: Walk versions
         env:
           APP_KEY: ${{ secrets.DROPBOX_APP_KEY }}
           APP_SECRET: ${{ secrets.DROPBOX_APP_SECRET }}
@@ -42,12 +42,10 @@ jobs:
           except Exception as e:
               print('token fail: %s' % e)
 
-          def post(url, payload, hdr_use=None, timeout=90):
-              body = json.dumps(payload).encode()
+          def post(url, payload, timeout=90):
               req = urllib.request.Request(
-                  url, data=body,
-                  headers={'Authorization': hdr_use or hdr,
-                           'Content-Type': 'application/json'})
+                  url, data=json.dumps(payload).encode(),
+                  headers={'Authorization': hdr, 'Content-Type': 'application/json'})
               try:
                   with urllib.request.urlopen(req, timeout=timeout) as r:
                       return r.status, r.read().decode('utf-8', 'replace')
@@ -57,35 +55,54 @@ jobs:
                   return -1, 'EXC: %s' % e
 
           LIST = 'https://api.dropboxapi.com/2/files/list_folder'
+          CONT = 'https://api.dropboxapi.com/2/files/list_folder/continue'
 
-          print('=== A. metadata of shared link ===')
-          st, b = post('https://api.dropboxapi.com/2/sharing/get_shared_link_metadata',
-                       {'url': link})
-          print('  http=%s' % st)
-          print('  %s' % b[:600])
-
-          variants = [
-              ('B path="" no limit',  {'path': '', 'shared_link': {'url': link}, 'recursive': False}),
-              ('C path omitted',       {'shared_link': {'url': link}, 'recursive': False}),
-              ('D path="" limit100',   {'path': '', 'shared_link': {'url': link}, 'recursive': False, 'limit': 100}),
-              ('E path="" noincdel',   {'path': '', 'shared_link': {'url': link}, 'recursive': False, 'limit': 100, 'include_deleted': False}),
-              ('F path="/"',           {'path': '/', 'shared_link': {'url': link}, 'recursive': False}),
-          ]
-          good = None
-          for name, payload in variants:
+          def list_dir(path):
+              # 已知可用：必传 path，limit 100，不传 include_deleted
+              payload = {'path': path, 'shared_link': {'url': link},
+                         'recursive': False, 'limit': 100}
               st, b = post(LIST, payload)
-              ok = (st == 200)
-              print('=== %s -> http=%s' % (name, st))
-              if ok:
-                  d = json.loads(b)
-                  print('  entries=%d' % len(d.get('entries', [])))
-                  for e in d.get('entries', [])[:10]:
-                      print('   %s %s (%s)' % (e.get('.tag'), e.get('name'), e.get('size','')))
-                  if good is None:
-                      good = payload
-              else:
-                  print('  %s' % b[:250])
+              if st != 200:
+                  return None, 'http=%s %s' % (st, b[:200])
+              d = json.loads(b)
+              out = list(d.get('entries', []))
+              g = 0
+              while d.get('has_more') and g < 50:
+                  g += 1
+                  st2, b2 = post(CONT, {'cursor': d['cursor']})
+                  if st2 != 200: break
+                  d = json.loads(b2)
+                  out.extend(d.get('entries', []))
+              return out, None
 
-          print()
-          print('GOOD_VARIANT=%s' % json.dumps(good if good else {}, ensure_ascii=False))
+          # 根
+          root, err = list_dir('')
+          if err:
+              print('root ERROR %s' % err); raise SystemExit(1)
+          print('/ (%d)' % len(root))
+
+          all_apks = []
+          for e in root:
+              if e.get('.tag') != 'folder':
+                  continue
+              name = e.get('name')
+              p = e.get('path_display') or e.get('path_lower')
+              sub, err = list_dir(p)
+              if err:
+                  print('  %s ERROR %s' % (name, err)); continue
+              apks = [x for x in sub if x.get('.tag')=='file' and x.get('name','').lower().endswith('.apk')]
+              print('  [%s] %d entries, %d apk' % (name, len(sub), len(apks)))
+              for x in apks:
+                  print('     %s | %.2f MB | %s' % (
+                      x.get('name'), (x.get('size') or 0)/1048576.0, x.get('server_modified')))
+                  all_apks.append(x)
+              for x in sub:
+                  if x.get('.tag') == 'folder':
+                      print('     [subdir] %s' % x.get('name'))
+
+          all_apks.sort(key=lambda e: e.get('server_modified',''), reverse=True)
+          print('=== SUMMARY apks=%d ===' % len(all_apks))
+          for e in all_apks[:6]:
+              print('  * %s' % e.get('path_display'))
+              print('    size=%s mtime=%s' % (e.get('size'), e.get('server_modified')))
           PY
