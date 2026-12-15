@@ -333,7 +333,7 @@ jobs:
           APK_NAME: ${{ steps.find.outputs.apk_name }}
         run: |
           set -euo pipefail
-          NOTES="Latest APK | ${APK_NAME}"
+          NOTES="${APK_NAME}"
           if gh release view "$FIXED_TAG" >/dev/null 2>&1; then
             gh release upload "$FIXED_TAG" "$APK_NAME" --clobber
           else
