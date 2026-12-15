@@ -1,0 +1,110 @@
+name: dropbox-tree
+
+# 临时诊断：打印共享文件夹完整目录树，定位 APK 位置。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  DROPBOX_SHARED_LINK: 'https://www.dropbox.com/scl/fo/z1p8lmtbpxgy8l7n2clvi/APxk-esOa0RWUM6jeyFLAP4/Archive/Tasker-Direct?rlkey=7invuj96u4ccbldu10z6jgier&subfolder_nav_tracking=1&dl=0'
+
+jobs:
+  tree:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Dump tree
+        env:
+          APP_KEY: ${{ secrets.DROPBOX_APP_KEY }}
+          APP_SECRET: ${{ secrets.DROPBOX_APP_SECRET }}
+        run: |
+          set -uo pipefail
+          python3 - <<'PY'
+          import base64, json, os, urllib.request, urllib.error
+
+          key = os.environ['APP_KEY'].strip(); sec = os.environ['APP_SECRET'].strip()
+          link = os.environ['DROPBOX_SHARED_LINK'].strip()
+          basic = 'Basic ' + base64.b64encode(f'{key}:{sec}'.encode()).decode()
+
+          hdr = basic
+          try:
+              req = urllib.request.Request(
+                  'https://api.dropboxapi.com/oauth2/token',
+                  data=b'grant_type=client_credentials',
+                  headers={'Authorization': basic,
+                           'Content-Type': 'application/x-www-form-urlencoded'})
+              with urllib.request.urlopen(req, timeout=60) as r:
+                  tok = json.load(r).get('access_token') or ''
+              if tok: hdr = 'Bearer ' + tok; print('auth ok')
+          except Exception as e:
+              print('token fail: %s' % e)
+
+          def call(url, payload, timeout=90):
+              req = urllib.request.Request(
+                  url, data=json.dumps(payload).encode(),
+                  headers={'Authorization': hdr, 'Content-Type': 'application/json'})
+              try:
+                  with urllib.request.urlopen(req, timeout=timeout) as r:
+                      return r.status, r.read().decode('utf-8', 'replace')
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read().decode('utf-8', 'replace')
+              except Exception as e:
+                  return -1, 'EXC: %s' % e
+
+          def list_dir(path):
+              # 关键：根目录不传 path 字段
+              payload = {'shared_link': {'url': link},
+                         'recursive': False, 'limit': 2000, 'include_deleted': False}
+              if path:
+                  payload['path'] = path
+              st, body = call('https://api.dropboxapi.com/2/files/list_folder', payload)
+              if st != 200:
+                  return None, 'http=%s %s' % (st, body[:250])
+              d = json.loads(body)
+              out = list(d.get('entries', []))
+              g = 0
+              while d.get('has_more') and g < 50:
+                  g += 1
+                  st2, b2 = call('https://api.dropboxapi.com/2/files/list_folder/continue',
+                                 {'cursor': d['cursor']})
+                  if st2 != 200:
+                      return out, 'continue http=%s' % st2
+                  d = json.loads(b2)
+                  out.extend(d.get('entries', []))
+              return out, None
+
+          queue = ['']
+          visited = set()
+          all_apks = []
+          while queue and len(visited) < 80:
+              cur = queue.pop(0)
+              if cur in visited: continue
+              visited.add(cur)
+              ents, err = list_dir(cur)
+              if err:
+                  print('%s  ERROR %s' % (cur or '/', err))
+                  continue
+              print('%s  (%d entries)' % (cur or '/', len(ents)))
+              dirs = []
+              for e in ents:
+                  tag = e.get('.tag')
+                  nm = e.get('name')
+                  if tag == 'folder':
+                      print('   [D] %s' % nm)
+                      dirs.append(e.get('path_display') or e.get('path_lower'))
+                  else:
+                      sz = e.get('size', 0)
+                      print('   [F] %s  %.1f MB  %s' % (nm, sz/1048576.0, e.get('server_modified','')))
+                      if nm and nm.lower().endswith('.apk'):
+                          all_apks.append(e)
+              queue.extend(dirs)
+
+          all_apks.sort(key=lambda e: e.get('server_modified',''), reverse=True)
+          print('=== SUMMARY ===')
+          print('dirs=%d apks=%d' % (len(visited), len(all_apks)))
+          for e in all_apks[:10]:
+              print('  * %s | %.1f MB | %s' % (
+                  e.get('path_display'), (e.get('size') or 0)/1048576.0, e.get('server_modified')))
+          PY
