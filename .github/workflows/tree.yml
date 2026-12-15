@@ -1,6 +1,6 @@
 name: dropbox-tree
 
-# 临时诊断：打印共享文件夹完整目录树，定位 APK 位置。
+# 临时诊断：测试 list_folder 各种参数组合，找出能列根目录的写法。
 on:
   workflow_dispatch:
 
@@ -11,11 +11,11 @@ env:
   DROPBOX_SHARED_LINK: 'https://www.dropbox.com/scl/fo/z1p8lmtbpxgy8l7n2clvi/APxk-esOa0RWUM6jeyFLAP4/Archive/Tasker-Direct?rlkey=7invuj96u4ccbldu10z6jgier&subfolder_nav_tracking=1&dl=0'
 
 jobs:
-  tree:
+  probe:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - name: Dump tree
+      - name: Variant matrix
         env:
           APP_KEY: ${{ secrets.DROPBOX_APP_KEY }}
           APP_SECRET: ${{ secrets.DROPBOX_APP_SECRET }}
@@ -37,14 +37,17 @@ jobs:
                            'Content-Type': 'application/x-www-form-urlencoded'})
               with urllib.request.urlopen(req, timeout=60) as r:
                   tok = json.load(r).get('access_token') or ''
-              if tok: hdr = 'Bearer ' + tok; print('auth ok')
+              if tok: hdr = 'Bearer ' + tok
+              print('auth ok')
           except Exception as e:
               print('token fail: %s' % e)
 
-          def call(url, payload, timeout=90):
+          def post(url, payload, hdr_use=None, timeout=90):
+              body = json.dumps(payload).encode()
               req = urllib.request.Request(
-                  url, data=json.dumps(payload).encode(),
-                  headers={'Authorization': hdr, 'Content-Type': 'application/json'})
+                  url, data=body,
+                  headers={'Authorization': hdr_use or hdr,
+                           'Content-Type': 'application/json'})
               try:
                   with urllib.request.urlopen(req, timeout=timeout) as r:
                       return r.status, r.read().decode('utf-8', 'replace')
@@ -53,58 +56,36 @@ jobs:
               except Exception as e:
                   return -1, 'EXC: %s' % e
 
-          def list_dir(path):
-              # 关键：根目录不传 path 字段
-              payload = {'shared_link': {'url': link},
-                         'recursive': False, 'limit': 2000, 'include_deleted': False}
-              if path:
-                  payload['path'] = path
-              st, body = call('https://api.dropboxapi.com/2/files/list_folder', payload)
-              if st != 200:
-                  return None, 'http=%s %s' % (st, body[:250])
-              d = json.loads(body)
-              out = list(d.get('entries', []))
-              g = 0
-              while d.get('has_more') and g < 50:
-                  g += 1
-                  st2, b2 = call('https://api.dropboxapi.com/2/files/list_folder/continue',
-                                 {'cursor': d['cursor']})
-                  if st2 != 200:
-                      return out, 'continue http=%s' % st2
-                  d = json.loads(b2)
-                  out.extend(d.get('entries', []))
-              return out, None
+          LIST = 'https://api.dropboxapi.com/2/files/list_folder'
 
-          queue = ['']
-          visited = set()
-          all_apks = []
-          while queue and len(visited) < 80:
-              cur = queue.pop(0)
-              if cur in visited: continue
-              visited.add(cur)
-              ents, err = list_dir(cur)
-              if err:
-                  print('%s  ERROR %s' % (cur or '/', err))
-                  continue
-              print('%s  (%d entries)' % (cur or '/', len(ents)))
-              dirs = []
-              for e in ents:
-                  tag = e.get('.tag')
-                  nm = e.get('name')
-                  if tag == 'folder':
-                      print('   [D] %s' % nm)
-                      dirs.append(e.get('path_display') or e.get('path_lower'))
-                  else:
-                      sz = e.get('size', 0)
-                      print('   [F] %s  %.1f MB  %s' % (nm, sz/1048576.0, e.get('server_modified','')))
-                      if nm and nm.lower().endswith('.apk'):
-                          all_apks.append(e)
-              queue.extend(dirs)
+          print('=== A. metadata of shared link ===')
+          st, b = post('https://api.dropboxapi.com/2/sharing/get_shared_link_metadata',
+                       {'url': link})
+          print('  http=%s' % st)
+          print('  %s' % b[:600])
 
-          all_apks.sort(key=lambda e: e.get('server_modified',''), reverse=True)
-          print('=== SUMMARY ===')
-          print('dirs=%d apks=%d' % (len(visited), len(all_apks)))
-          for e in all_apks[:10]:
-              print('  * %s | %.1f MB | %s' % (
-                  e.get('path_display'), (e.get('size') or 0)/1048576.0, e.get('server_modified')))
+          variants = [
+              ('B path="" no limit',  {'path': '', 'shared_link': {'url': link}, 'recursive': False}),
+              ('C path omitted',       {'shared_link': {'url': link}, 'recursive': False}),
+              ('D path="" limit100',   {'path': '', 'shared_link': {'url': link}, 'recursive': False, 'limit': 100}),
+              ('E path="" noincdel',   {'path': '', 'shared_link': {'url': link}, 'recursive': False, 'limit': 100, 'include_deleted': False}),
+              ('F path="/"',           {'path': '/', 'shared_link': {'url': link}, 'recursive': False}),
+          ]
+          good = None
+          for name, payload in variants:
+              st, b = post(LIST, payload)
+              ok = (st == 200)
+              print('=== %s -> http=%s' % (name, st))
+              if ok:
+                  d = json.loads(b)
+                  print('  entries=%d' % len(d.get('entries', [])))
+                  for e in d.get('entries', [])[:10]:
+                      print('   %s %s (%s)' % (e.get('.tag'), e.get('name'), e.get('size','')))
+                  if good is None:
+                      good = payload
+              else:
+                  print('  %s' % b[:250])
+
+          print()
+          print('GOOD_VARIANT=%s' % json.dumps(good if good else {}, ensure_ascii=False))
           PY
